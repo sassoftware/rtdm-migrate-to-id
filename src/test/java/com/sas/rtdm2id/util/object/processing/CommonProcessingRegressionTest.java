@@ -63,8 +63,8 @@ class CommonProcessingRegressionTest {
 
     @Test
     void namesRequestGlobalAndCalculatedVariablesFromTheirIdAlone() {
-        assertEquals("Request.assetSegment", CommonProcessing.sourceQualifiedName("events.assetSegment"));
-        assertEquals("Request.x", CommonProcessing.sourceQualifiedName("inputVariables.x"));
+        assertEquals("assetSegment", CommonProcessing.sourceQualifiedName("events.assetSegment"));
+        assertEquals("x", CommonProcessing.sourceQualifiedName("inputVariables.x"));
         assertEquals("Global.TEST_MODE", CommonProcessing.sourceQualifiedName("globals.TEST_MODE"));
         assertEquals("CalculatedDataItem.check", CommonProcessing.sourceQualifiedName("calculatedDataItems.check"));
         assertEquals("Identifier.cdRetorno", CommonProcessing.sourceQualifiedName("identifiers.cdRetorno"));
@@ -246,7 +246,7 @@ class CommonProcessingRegressionTest {
         }
 
         assertEquals(1, signatures.size());
-        assertEquals("Requestscore", signatures.get(0).getName());
+        assertEquals("score", signatures.get(0).getName());
         assertEquals("integer", signatures.get(0).getDataType());
     }
 
@@ -363,7 +363,7 @@ class CommonProcessingRegressionTest {
             ruleSet.getValue().getSignature().stream().map(Signature::getName).toList());
         Step step = storage.getRuleSetStepMap().get("diff_calc");
         assertTrue(step.getMappings().stream().anyMatch(mapping -> "Amt".equals(mapping.getStepTermName())
-            && "RequestAmt".equals(mapping.getTargetDecisionTermName())));
+            && "Amt".equals(mapping.getTargetDecisionTermName())));
         assertTrue(step.getMappings().stream().anyMatch(mapping -> "GlobalAmt".equals(mapping.getStepTermName())
             && "GlobalAmt".equals(mapping.getTargetDecisionTermName())));
     }

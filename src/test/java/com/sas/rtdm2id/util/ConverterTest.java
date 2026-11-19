@@ -52,6 +52,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -412,20 +413,16 @@ class ConverterTest {
 
         List<Step> steps = converter.addCustomObjectStep(node, decision, (short) 1, nodeName);
 
-        String assignedName = processing.sanitizeVariableName(ruleSet.getName() + "_TRANSACTION_ID");
-        assertTrue(assignedStep.getMappings().stream().anyMatch(mapping ->
-            "TRANSACTION_ID".equals(mapping.getStepTermName())
-                && assignedName.equals(mapping.getTargetDecisionTermName())
-                && Mapping.DirectionEnum.INOUT.equals(mapping.getDirection())));
-        assertTrue(decision.getSignature().stream().anyMatch(term ->
-            assignedName.equals(term.getName()) && SignatureTerm.DataTypeEnum.STRING.equals(term.getDataType())));
-        Mapping sourceMapping = assignedStep.getMappings().stream()
-            .filter(mapping -> "RequestTransactionID".equals(mapping.getStepTermName())).findFirst().orElseThrow();
-        assertEquals("RequestTransactionID", sourceMapping.getTargetDecisionTermName());
+        // The input's value is another variable, which the code file step reads itself: the _input_values RuleSet has
+        // nothing to assign and is left out
+        assertEquals(1, steps.size());
+        assertNull(assignedStep.getMappings());
+        Mapping sourceMapping = steps.get(0).getMappings().get(0);
+        assertEquals("TRANSACTION_ID", sourceMapping.getStepTermName());
+        assertEquals("TransactionID", sourceMapping.getTargetDecisionTermName());
         assertEquals(Mapping.DirectionEnum.INPUT, sourceMapping.getDirection());
-        assertEquals("RequestTransactionID", steps.get(1).getMappings().get(0).getTargetDecisionTermName());
         assertTrue(decision.getSignature().stream().anyMatch(term ->
-            "RequestTransactionID".equals(term.getName()) && SignatureTerm.DataTypeEnum.STRING.equals(term.getDataType())));
+            "TransactionID".equals(term.getName()) && SignatureTerm.DataTypeEnum.STRING.equals(term.getDataType())));
         assertEquals(SignatureTerm.DataTypeEnum.DECIMAL, numericTransaction.getDataType());
         verifyNoInteractions(restTemplate);
     }

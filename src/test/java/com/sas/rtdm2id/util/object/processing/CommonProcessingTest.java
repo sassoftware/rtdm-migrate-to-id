@@ -116,7 +116,7 @@ class CommonProcessingTest {
                 expected.getSignature().stream().map(term -> term.getName() + " " + term.getDirection() + " "
                     + term.getDataType()).toList());
             assertEquals(List.of("CalculatedDataItemfirst->CalculatedDataItemfirst output",
-                    "CalculatedDataItemsecond->CalculatedDataItemsecond output", "number->Requestnumber input"),
+                    "CalculatedDataItemsecond->CalculatedDataItemsecond output", "number->number input"),
                 steps.get(0).getMappings().stream().map(mapping -> mapping.getStepTermName() + "->"
                     + mapping.getTargetDecisionTermName() + " " + mapping.getDirection().getValue()).toList());
             assertSame(steps.get(0), storage.getRuleSetStepMap().get(expected.getName()));
@@ -588,8 +588,8 @@ class CommonProcessingTest {
         // An identifier fed by a Start request variable lives in the request term: the caller supplies the initial
         // value, a linked process output overwrites it, and readers of identifiers.interactionId read it
         processing.addProducedOutput("Expor DataGrid.Groovy_Exposicao_v2.0.1tid", "tid", "string", step, decision);
-        assertEquals("RequestinteractionID", step.getMappings().get(2).getTargetDecisionTermName());
-        assertEquals("Request.interactionID", processing.nodeOutputReference("identifiers.interactionId"));
+        assertEquals("interactionID", step.getMappings().get(2).getTargetDecisionTermName());
+        assertEquals("interactionID", processing.nodeOutputReference("identifiers.interactionId"));
     }
 
     @Test
@@ -760,7 +760,7 @@ class CommonProcessingTest {
                 assertTrue(step.getMappings().stream().anyMatch(mapping ->
                     expected[0].equals(mapping.getStepTermName())
                         && (("GV_STATUS_MSG_SUCCESS".equals(expected[0]) ? "Global"
-                            : "isCodebtorInvolved".equals(expected[0]) ? "CalculatedDataItem" : "Request") + expected[0])
+                            : "isCodebtorInvolved".equals(expected[0]) ? "CalculatedDataItem" : "") + expected[0])
                             .equals(mapping.getTargetDecisionTermName())));
             }
         }
@@ -1004,7 +1004,7 @@ class CommonProcessingTest {
             assertEquals(2, step.getMappings().size());
             assertTrue(step.getMappings().stream().anyMatch(mapping ->
                 "BD_NEW_NUM_4".equals(mapping.getStepTermName())
-                    && "RequestBD_NEW_NUM_4".equals(mapping.getTargetDecisionTermName())
+                    && "BD_NEW_NUM_4".equals(mapping.getTargetDecisionTermName())
                     && Mapping.DirectionEnum.INPUT.equals(mapping.getDirection())));
             assertTrue(step.getMappings().stream().anyMatch(mapping ->
                 "CalculatedDataItemBD_NEW_NUM_4".equals(mapping.getStepTermName())
@@ -1102,12 +1102,22 @@ class CommonProcessingTest {
     ruleSet.setId("rule-set-id");
     ruleSet.setName(ruleSetName);
     step.setRuleSet(ruleSet);
+    mapStorage.getRuleSetStepMap().put(ruleSetName, step);
+    ProcessNodeDataDO node = new ProcessNodeDataDO();
+    node.setNodeId("node");
+    ProcessNodeDataDO.Process process = new ProcessNodeDataDO.Process();
+    process.setProcessTypeDescription("custom");
+    process.setInputVariableList(inputs);
+    node.setProcess(process);
     Decision decision = new Decision();
 
-    converter.updateRuleSet(inputs, step, decision);
+    List<Step> steps = converter.addCustomObjectStep(node, decision, (short) 1, "process");
 
-    assertTrue(step.getMappings().stream().anyMatch(mapping ->
-        "GlobalurlConsultQuotaIn795250248".equals(mapping.getStepTermName())
+    // The code file step reads the global itself, so the existing _input_values RuleSet is not used for it
+    assertEquals(1, steps.size());
+    assertNull(step.getMappings());
+    assertTrue(steps.get(0).getMappings().stream().anyMatch(mapping ->
+        "urlWsdlMw".equals(mapping.getStepTermName())
             && global.getName().equals(mapping.getTargetDecisionTermName())));
     assertTrue(decision.getSignature().stream().anyMatch(term -> "global-id".equals(term.getGlobalVariableId())));
     verify(restTemplate, atLeastOnce()).exchange(

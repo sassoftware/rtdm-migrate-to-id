@@ -35,6 +35,10 @@ public class MapStorage {
     private final Map<String, Date> ruleSetModifiedDate = new HashMap<>();
     private final Map<String, Boolean> ruleSetIsUpdated = new HashMap<>();
     private final Map<String, Boolean> ruleSetIsActionUpdated = new HashMap<>();
+    // Existing RuleSets with content this migration reuses: checked against what it produces instead of written
+    private final Map<String, ReusedRuleSet> reusedRuleSets = new HashMap<>();
+    // Reused RuleSet name -> how its content differs from what this migration produces (first difference found)
+    private final Map<String, String> ruleSetConflicts = new LinkedHashMap<>();
     private final Map<String, List<Step>> nodeIdStepMap = new HashMap<>();
     private final Map<String, ConditionBranch> branchNodeIdConditionBranchMap = new HashMap<>();
     private final Map<Short, CustomObjectStep> customObjectStepHashMap = new HashMap<>();
@@ -66,6 +70,8 @@ public class MapStorage {
         ruleSetModifiedDate.clear();
         ruleSetIsUpdated.clear();
         ruleSetIsActionUpdated.clear();
+        reusedRuleSets.clear();
+        ruleSetConflicts.clear();
         nodeIdStepMap.clear();
         branchNodeIdConditionBranchMap.clear();
         customObjectStepHashMap.clear();

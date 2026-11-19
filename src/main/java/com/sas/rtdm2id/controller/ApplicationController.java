@@ -36,9 +36,28 @@ public class ApplicationController {
             @RequestParam(value = "password") String password,
             @RequestParam(value = "parentFolderUri", defaultValue = "/folders/folders/@myFolder", required = false) String parentFolderUri,
             @RequestParam(value = "protocol", defaultValue = "http", required = false) String protocol,
-            @RequestParam(value = "useCrossBranchLinks", defaultValue = "true", required = false) String useCrossBranchLinks) {
-        return new ResponseEntity<>(new Rtdm2IdResponse<>(new Meta(0, "OK"), applicationService.createDiagram(baseIp, xml, login, password, protocol, parentFolderUri, useCrossBranchLinks))
-                , HttpStatus.CREATED);
+            @RequestParam(value = "useCrossBranchLinks", defaultValue = "true", required = false) String useCrossBranchLinks,
+            @RequestParam(value = "batchInputTable", required = false) String batchInputTable,
+            @RequestParam(value = "casServer", required = false) String casServer) {
+        return new ResponseEntity<>(new Rtdm2IdResponse<>(new Meta(0, "OK"), applicationService.createDiagram(baseIp, xml, login, password, protocol, parentFolderUri, useCrossBranchLinks,
+                batchInputTable, casServer)), HttpStatus.CREATED);
+    }
+
+    /**
+     * Restricts the inputs of an already migrated Decision to the columns of a batch input table, for when the table
+     * did not exist at migration time.
+     */
+    @PostMapping("apply-batch-inputs")
+    public ResponseEntity<Rtdm2IdResponse<String>> applyBatchInputs(
+            @RequestParam(value = "baseIp") String baseIp,
+            @RequestParam(value = "login") String login,
+            @RequestParam(value = "password") String password,
+            @RequestParam(value = "protocol", defaultValue = "http", required = false) String protocol,
+            @RequestParam(value = "decisionName") String decisionName,
+            @RequestParam(value = "batchInputTable") String batchInputTable,
+            @RequestParam(value = "casServer", required = false) String casServer) {
+        return new ResponseEntity<>(new Rtdm2IdResponse<>(new Meta(0, "OK"), applicationService.applyBatchInputs(baseIp, login, password, protocol,
+                decisionName, batchInputTable, casServer)), HttpStatus.OK);
     }
 
     @PostMapping("register-client")

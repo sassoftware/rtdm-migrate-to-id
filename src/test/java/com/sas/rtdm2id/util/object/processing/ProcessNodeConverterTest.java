@@ -10,6 +10,8 @@ import com.sas.rtdm2id.model.id.decision.Step;
 import com.sas.rtdm2id.model.id.files.CodeFileSignature;
 import com.sas.rtdm2id.model.id.rules.Action;
 import com.sas.rtdm2id.model.id.rules.Rule;
+import com.sas.rtdm2id.model.id.rules.RuleSet;
+import com.sas.rtdm2id.model.id.rules.Signature;
 import com.sas.rtdm2id.model.rtdm.Batch;
 import com.sas.rtdm2id.model.rtdm.ProcessNodeDataDO;
 import com.sas.rtdm2id.util.tree.impl.TreeUtil;
@@ -93,6 +95,13 @@ class ProcessNodeConverterTest {
         String plain = "package p;\n /* note */ method execute(); end;\nendpackage;\n";
         assertEquals(plain, ProcessNodeConverter.splitNestedCommentOpeners(plain));
         assertEquals("/* never closed /* ", ProcessNodeConverter.splitNestedCommentOpeners("/* never closed /* "));
+    }
+
+    @Test
+    void writesTheModelHeaderAsABlockComment() {
+        // CAS DS2 rejects a // comment before the package in a Scoring test
+        assertEquals("/* Model from RTDM: Risk_Model */", ProcessNodeConverter.modelHeader("Risk_Model"));
+        assertEquals("/* Model from RTDM: a * / b / * c */", ProcessNodeConverter.modelHeader("a */ b /* c"));
     }
 
     /** Comment stripping as ID's DS2 parser does it (MAS StrippedDS2PreLexer): "/*" inside a comment nests. */
@@ -489,6 +498,117 @@ class ProcessNodeConverterTest {
         assertTrue(inputValues.getMappings().stream().anyMatch(mapping -> "Decision_out".equals(mapping.getStepTermName())
             && "RF_CheckDecision".equals(mapping.getTargetDecisionTermName())
             && Mapping.DirectionEnum.OUTPUT.equals(mapping.getDirection())));
+    }
+
+    @Test
+    void readsVariableInputsAtTheCodeFileAndAssignsOnlyInOutParameters() throws Exception {
+        // RECORD_ID's value is a request variable, which the code file step reads itself, so the _input_values RuleSet
+        // does not copy it (the copy had to go to a term of the node's own and was never read). TRANSACTIONID is also an
+        // output, an in/out parameter: the RuleSet copies its value into the output term, so it is still assigned.
+        // Request variables have no source prefix, so TRANSACTIONID = <<events.TransactionID>> names the same RuleSet
+        // term twice (terms are matched case-insensitively); the source gets its own term, TransactionID_in.
+        MapStorage storage = new MapStorage();
+        CommonProcessing processing = spy(new CommonProcessing(mock(RestTemplate.class), storage, new TreeUtil()));
+        doNothing().when(processing).callPutRuleSet(any(), any());
+        doNothing().when(processing).addActionToRuleSet(any(), any());
+        ProcessNodeConverter converter = new ProcessNodeConverter(mock(RestTemplate.class), processing, storage);
+        Batch batch = (Batch) JAXBContext.newInstance(Batch.class).createUnmarshaller().unmarshal(new StringReader("""
+            <Batch><LogicalUnit><ProcessNodeDataDO><NodeId>hist</NodeId><NodeName>History</NodeName><Process>
+              <Name>History_v1</Name><ProcessTypeDescription>rules group</ProcessTypeDescription>
+              <InputVariableList>
+                <IBVariableDO><Name>RECORD_ID</Name><TypeDescription>string</TypeDescription>
+                  <Value><ValueTypeVarInfoDO><VarInfoId>events.TransactionID</VarInfoId><VarInfoSource>Request</VarInfoSource>
+                    <VarInfoName>TransactionID</VarInfoName><VarInfoType>Character</VarInfoType></ValueTypeVarInfoDO></Value>
+                </IBVariableDO>
+                <IBVariableDO><Name>TRANSACTIONID</Name><TypeDescription>string</TypeDescription>
+                  <Value><ValueTypeVarInfoDO><VarInfoId>events.TransactionID</VarInfoId><VarInfoSource>Request</VarInfoSource>
+                    <VarInfoName>TransactionID</VarInfoName><VarInfoType>Character</VarInfoType></ValueTypeVarInfoDO></Value>
+                </IBVariableDO>
+              </InputVariableList>
+              <OutputVariableList>
+                <IBVariableDO><Name>TRANSACTIONID</Name><TypeDescription>string</TypeDescription></IBVariableDO>
+              </OutputVariableList>
+            </Process></ProcessNodeDataDO></LogicalUnit></Batch>
+            """));
+        processing.registerNodeOutputs(batch);
+        ProcessNodeDataDO.Process process = batch.getLogicalUnit().getProcessNodeDataDOs().get(0).getProcess();
+        assertEquals(List.of(false, true), process.getInputVariableList().getIbVariableDOs().stream()
+            .map(input -> CommonProcessing.isAssignedInInputValues(process, input)).toList());
+        Step inputValues = new Step();
+        RuleSetStep reference = new RuleSetStep();
+        reference.setName("History_hist_input_values");
+        inputValues.setRuleSet(reference);
+        storage.getRuleSetStepMap().put("History_hist_input_values", inputValues);
+        storage.getRuleSetIsUpdated().put("History_hist_input_values", false);
+        storage.getRuleSetIsActionUpdated().put("History_hist_input_values", false);
+
+        List<Step> steps = converter.addCustomObjectStep(batch.getLogicalUnit().getProcessNodeDataDOs().get(0),
+            new Decision(), (short) 1, "History_hist");
+
+        ArgumentCaptor<Rule> rule = ArgumentCaptor.forClass(Rule.class);
+        verify(processing).addActionToRuleSet(any(), rule.capture());
+        assertEquals(List.of("TRANSACTIONID = TransactionID_in", "TRANSACTIONID_out = TRANSACTIONID"),
+            rule.getValue().getActions().stream().map(Action::getExpression).toList());
+        ArgumentCaptor<RuleSet> ruleSet = ArgumentCaptor.forClass(RuleSet.class);
+        verify(processing).callPutRuleSet(any(), ruleSet.capture());
+        assertEquals(Map.of("TRANSACTIONID", "inOut", "TransactionID_in", "input", "TRANSACTIONID_out", "output"),
+            ruleSet.getValue().getSignature().stream().collect(Collectors.toMap(Signature::getName, Signature::getDirection)));
+        Map<String, String> mappings = inputValues.getMappings().stream().collect(Collectors.toMap(
+            Mapping::getStepTermName, mapping -> mapping.getDirection().getValue() + " " + mapping.getTargetDecisionTermName()));
+        String outputTerm = processing.nodeOutputTermName(CommonProcessing.nodeOutputId("History", null, "TRANSACTIONID"));
+        assertEquals(Map.of("TransactionID_in", "input TransactionID", "TRANSACTIONID", "inOut TRANSACTIONID_1",
+            "TRANSACTIONID_out", "output " + outputTerm), mappings);
+        Map<String, String> codeFileMappings = steps.get(1).getMappings().stream().collect(Collectors.toMap(
+            Mapping::getStepTermName, mapping -> mapping.getDirection().getValue() + " " + mapping.getTargetDecisionTermName()));
+        assertEquals(Map.of("RECORD_ID", "input TransactionID", "TRANSACTIONID", "inOut " + outputTerm), codeFileMappings);
+    }
+
+    @Test
+    void keepsALiteralInputOutOfTheRequestVariableOfTheSameName() throws Exception {
+        // Request variables have no source prefix. A literal input value is written by the _input_values RuleSet to a
+        // term named after the input, which is the request variable Action here; writing it there would overwrite the
+        // caller's value, so the input gets a term of its own node.
+        MapStorage storage = new MapStorage();
+        CommonProcessing processing = spy(new CommonProcessing(mock(RestTemplate.class), storage, new TreeUtil()));
+        doNothing().when(processing).callPutRuleSet(any(), any());
+        doNothing().when(processing).addActionToRuleSet(any(), any());
+        ProcessNodeConverter converter = new ProcessNodeConverter(mock(RestTemplate.class), processing, storage);
+        Batch batch = (Batch) JAXBContext.newInstance(Batch.class).createUnmarshaller().unmarshal(new StringReader("""
+            <Batch><LogicalUnit>
+            <StartNodeDataDO><NodeId>start</NodeId><Event><RequestVars><IBVariableDO>
+              <Name>Action</Name><TypeDescription>string</TypeDescription>
+            </IBVariableDO></RequestVars></Event></StartNodeDataDO>
+            <ProcessNodeDataDO><NodeId>read</NodeId><NodeName>Read</NodeName><Process>
+              <Name>Read_v1</Name><ProcessTypeDescription>rules group</ProcessTypeDescription>
+              <InputVariableList>
+                <IBVariableDO><Name>ACTION</Name><TypeDescription>string</TypeDescription>
+                  <Value><StringValue>RESERVE</StringValue></Value></IBVariableDO>
+                <IBVariableDO><Name>STATUS</Name><TypeDescription>string</TypeDescription>
+                  <Value><StringValue>OPEN</StringValue></Value></IBVariableDO>
+              </InputVariableList>
+            </Process></ProcessNodeDataDO></LogicalUnit></Batch>
+            """));
+        processing.registerNodeOutputs(batch);
+        Step inputValues = new Step();
+        RuleSetStep reference = new RuleSetStep();
+        reference.setName("Read_read_input_values");
+        inputValues.setRuleSet(reference);
+        storage.getRuleSetStepMap().put("Read_read_input_values", inputValues);
+        storage.getRuleSetIsUpdated().put("Read_read_input_values", false);
+        storage.getRuleSetIsActionUpdated().put("Read_read_input_values", false);
+        Decision decision = new Decision();
+
+        List<Step> steps = converter.addCustomObjectStep(batch.getLogicalUnit().getProcessNodeDataDOs().get(0), decision,
+            (short) 1, "Read_read");
+
+        Map<String, String> ruleSetMappings = inputValues.getMappings().stream().collect(Collectors.toMap(
+            Mapping::getStepTermName, mapping -> mapping.getDirection().getValue() + " " + mapping.getTargetDecisionTermName()));
+        assertEquals(Map.of("ACTION", "inOut ACTION_1", "STATUS", "inOut STATUS"), ruleSetMappings);
+        Map<String, String> codeFileMappings = steps.get(1).getMappings().stream().collect(Collectors.toMap(
+            Mapping::getStepTermName, mapping -> mapping.getDirection().getValue() + " " + mapping.getTargetDecisionTermName()));
+        assertEquals(Map.of("ACTION", "input ACTION_1", "STATUS", "input STATUS"), codeFileMappings);
+        assertFalse(decision.getSignature().stream().anyMatch(term -> "Action".equalsIgnoreCase(term.getName())),
+            decision.getSignature().toString());
     }
 
     @ParameterizedTest

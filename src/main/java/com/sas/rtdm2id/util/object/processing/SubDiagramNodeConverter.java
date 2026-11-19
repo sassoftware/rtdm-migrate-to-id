@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
+import static com.sas.rtdm2id.util.model.RTDM2IDConstants.NONE_DIRECTION;
 import static com.sas.rtdm2id.util.model.RTDM2IDConstants.INPUT_DIRECTION;
 import static com.sas.rtdm2id.util.model.RTDM2IDConstants.OUTPUT_DIRECTION;
 import static com.sas.rtdm2id.util.model.RTDM2IDConstants.IN_OUT_DIRECTION;
@@ -213,6 +214,8 @@ public class SubDiagramNodeConverter {
         List<Action> actionList = new ArrayList<>();
 
         IBVariableDOMapperImpl mapper = new IBVariableDOMapperImpl();
+        Set<String> assignedTerms = commonProcessing.assignedRuleSetTerms(ibVariableDOs.stream()
+            .map(ProcessNodeDataDO.Process.InputVariableList.IBVariableDO::getName).toList());
 
         for (ProcessNodeDataDO.Process.InputVariableList.IBVariableDO ibVariableDO : ibVariableDOs) {
             Signature signature = new Signature();
@@ -224,7 +227,8 @@ public class SubDiagramNodeConverter {
                 signatureList.add(signature);
             }
 
-            commonProcessing.addAction(mapper.ibVariableDoGet(ibVariableDO), actionList, signatureList, step, decision);
+            commonProcessing.addAction(mapper.ibVariableDoGet(ibVariableDO), actionList, signatureList, step, decision,
+                assignedTerms);
         }
         ruleSet.setName(ruleSetForUpdate.getName());
         ruleSet.setSignature(signatureList);
@@ -261,7 +265,12 @@ public class SubDiagramNodeConverter {
                     } else {
                         commonProcessing.addMapping(ibVariableDOMapped, INPUT_DIRECTION, step, false, decision);
                     }
-                    commonProcessing.addNewSignatureItem(ibVariableDOMapped, "none", decision, null);
+                    // The input's own name is declared as before, except where it is a request variable's term (request
+                    // variables have no source prefix): declaring it again would turn that request input into in/out
+                    if (valueTypeVarInfoDO == null || !commonProcessing.isRequestTerm(
+                            commonProcessing.sanitizeVariableName(commonProcessing.changeVariableNameToFormat(varOriginalName)))) {
+                        commonProcessing.addNewSignatureItem(ibVariableDOMapped, "none", decision, null);
+                    }
                 }
                 if (valueTypeVarInfoDO != null) {
                     VarRef varRef = VarRefMapper.VAR_REF_MAPPER.varRefGet(valueTypeVarInfoDO);
@@ -270,16 +279,39 @@ public class SubDiagramNodeConverter {
             } else {
                 // An unset request variable is still declared (and assigned missing) by the _input_values RuleSet, so
                 // it needs its Decision term and mapping like a set one; otherwise ID rejects the RuleSet's mapping
-                commonProcessing.addMapping(ibVariableDOMapped, INPUT_DIRECTION, step, false, decision);
-                commonProcessing.addNewSignatureItem(ibVariableDOMapped, "none", decision, null);
+                String term = commonProcessing.sanitizeVariableName(commonProcessing.changeVariableNameToFormat(varOriginalName));
+                if (commonProcessing.isRequestTerm(term)) {
+                    // Request variables have no source prefix: reading the term of this name would pass the caller's
+                    // request value instead of missing (and declaring it would make that request input in/out)
+                    addUnsetInputMapping(ibVariableDOMapped, commonProcessing.nodePrivateTerm(
+                        commonProcessing.makeSubdiagramNodeRuleSetName(subDiagramNodeDataDO), varOriginalName), step, decision);
+                } else {
+                    commonProcessing.addMapping(ibVariableDOMapped, INPUT_DIRECTION, step, false, decision);
+                    commonProcessing.addNewSignatureItem(ibVariableDOMapped, "none", decision, null);
+                }
             }
         }
     }
 
+    private void addUnsetInputMapping(IBVariableDO input, String unsetTerm, Step step, Decision decision) {
+        Mapping mapping = new Mapping();
+        mapping.setDirection(Mapping.DirectionEnum.INPUT);
+        mapping.setStepTermName(commonProcessing.sanitizeAndReduceVariableName(input.getName()));
+        mapping.setTargetDecisionTermName(unsetTerm);
+        commonProcessing.checkMappingForDuplicate(mapping, step);
+        SignatureTerm signatureTerm = new SignatureTerm();
+        signatureTerm.setName(unsetTerm);
+        signatureTerm.setDataType(commonProcessing.getDatatypeOfVar(input.getTypeDescription()));
+        if (SignatureTerm.DataTypeEnum.DATAGRID.equals(signatureTerm.getDataType())) {
+            signatureTerm.setDataGridExtension(new ArrayList<>());
+        }
+        commonProcessing.checkSignatureTermForDuplicate(NONE_DIRECTION, decision, signatureTerm);
+    }
+
     /**
-     * The migrated sub-decision declares its Start request variables as {@code Request<name>} (see
-     * Converter.createDecision), so the step's input mappings must use those names as their step terms; mappings to
-     * terms the child does not declare are rejected by ID.
+     * The migrated sub-decision declares its Start request variables under their own names (see
+     * Converter.createDecision and CommonProcessing.requestTermName), so the step's input mappings must use those names
+     * as their step terms; mappings to terms the child does not declare are rejected by ID.
      */
     private void useChildRequestTermNames(SubDiagramNodeDataDO subDiagramNodeDataDO, Step step) {
         if (step.getMappings() == null) {

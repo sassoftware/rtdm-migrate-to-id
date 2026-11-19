@@ -349,8 +349,8 @@ public class MultiSelectNodeConverter {
 
         String source = formattedFilterValue.substring(0, separatorIndex);
         if (SOURCE_EVENT.equals(source)) {
-            // "Request.X" is already the signature's name for the request variable
-            return formattedFilterValue;
+            // "Request.X": the request variable is a Decision term under its own name
+            return formattedFilterValue.substring(separatorIndex + 1);
         }
         if (SOURCE_GLOBAL.equals(source)) {
             return formattedFilterValue.substring(separatorIndex + 1);

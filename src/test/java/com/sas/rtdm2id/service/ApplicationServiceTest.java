@@ -7,6 +7,7 @@ import com.sas.rtdm2id.model.dto.rtdm.model.ClientIdResponse;
 import com.sas.rtdm2id.model.dto.rtdm.model.OAuthTokenResponse;
 import com.sas.rtdm2id.model.rtdm.Batch;
 import com.sas.rtdm2id.model.rtdm.CampaignDO;
+import com.sas.rtdm2id.util.BatchInputVariables;
 import com.sas.rtdm2id.util.Converter;
 import com.sas.rtdm2id.util.MarshallerWrapper;
 import com.sas.rtdm2id.util.object.processing.CommonProcessing;
@@ -36,6 +37,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -94,6 +96,101 @@ class ApplicationServiceTest {
     }
 
     @Test
+    void writesNothingToViyaWhenASubdiagramDecisionIsMissing() {
+	// Code files and (still empty) RuleSets created before the failure were reused unchanged by the next migration
+	RestTemplate restTemplate = mock(RestTemplate.class);
+	CommonProcessing commonProcessing = mock(CommonProcessing.class);
+	ProcessNodeConverter processNodeConverter = mock(ProcessNodeConverter.class);
+	SubDiagramNodeConverter subDiagramNodeConverter = mock(SubDiagramNodeConverter.class);
+	Converter converter = mock(Converter.class);
+	TreeUtil treeUtil = spy(new TreeUtil());
+	Batch batch = batchWithCampaignName("Parent Decision");
+	doReturn(new GenericTree<Short>()).when(treeUtil).createTree(batch.getLogicalUnit());
+	OAuthTokenResponse token = OAuthTokenResponse.builder()
+		.accessToken("access-token").expiresIn(3600).build();
+	when(restTemplate.postForEntity(any(URI.class), any(HttpEntity.class), eq(OAuthTokenResponse.class)))
+		.thenReturn(ResponseEntity.ok(token));
+	when(commonProcessing.getSubDiagramNodeNames(batch)).thenReturn(Collections.emptyList());
+	doThrow(new IllegalStateException("Could not resolve the migrated Decision for subdiagram(s): 'Child'"))
+		.when(subDiagramNodeConverter).getSubdiagrams(batch);
+	ApplicationService service = new ApplicationService(restTemplate, mock(MarshallerWrapper.class),
+		converter, processNodeConverter, subDiagramNodeConverter, commonProcessing, treeUtil, new MapStorage());
+
+	assertEquals("Could not resolve the migrated Decision for subdiagram(s): 'Child'", service.createDiagram("viya.example",
+		batch, "login", "password", "http", "/folders/folders/@myFolder", "false"));
+
+	verify(processNodeConverter, never()).createCustomNodes(any(Batch.class));
+	verify(commonProcessing, never()).createRuleSets(any(Batch.class));
+	verify(restTemplate, never()).postForEntity(any(URI.class), any(HttpEntity.class), eq(String.class));
+    }
+
+    @Test
+    void doesNotCreateTheDecisionWhenAReusedRuleSetDiffers() {
+	RestTemplate restTemplate = mock(RestTemplate.class);
+	CommonProcessing commonProcessing = mock(CommonProcessing.class);
+	Converter converter = mock(Converter.class);
+	TreeUtil treeUtil = spy(new TreeUtil());
+	Batch batch = batchWithCampaignName("Re-migrated Decision");
+	doReturn(new GenericTree<Short>()).when(treeUtil).createTree(batch.getLogicalUnit());
+	OAuthTokenResponse token = OAuthTokenResponse.builder()
+		.accessToken("access-token").expiresIn(3600).build();
+	when(restTemplate.postForEntity(any(URI.class), any(HttpEntity.class), eq(OAuthTokenResponse.class)))
+		.thenReturn(ResponseEntity.ok(token));
+	when(commonProcessing.getSubDiagramNodeNames(batch)).thenReturn(Collections.emptyList());
+	when(converter.createDecision(eq(batch), any())).thenReturn(new Decision());
+	doThrow(new IllegalStateException("Existing RuleSet(s) differ"))
+		.when(commonProcessing).verifyReusedRuleSets();
+	ApplicationService service = new ApplicationService(restTemplate, mock(MarshallerWrapper.class),
+		converter, mock(ProcessNodeConverter.class), mock(SubDiagramNodeConverter.class), commonProcessing, treeUtil,
+		new MapStorage());
+
+	assertEquals("Existing RuleSet(s) differ", service.createDiagram("viya.example", batch,
+		"login", "password", "http", "/folders/folders/@myFolder", "false"));
+
+	verify(restTemplate, never()).postForEntity(any(URI.class), any(HttpEntity.class), eq(String.class));
+    }
+
+    @Test
+    void restrictsInputsToTheBatchInputTableOrMigratesUnchangedWhenItDoesNotExistYet() {
+	for (boolean tableExists : List.of(true, false)) {
+	    RestTemplate restTemplate = mock(RestTemplate.class);
+	    CommonProcessing commonProcessing = mock(CommonProcessing.class);
+	    Converter converter = mock(Converter.class);
+	    BatchInputService batchInputService = mock(BatchInputService.class);
+	    TreeUtil treeUtil = spy(new TreeUtil());
+	    Batch batch = batchWithCampaignName("Batch Decision");
+	    doReturn(new GenericTree<Short>()).when(treeUtil).createTree(batch.getLogicalUnit());
+	    when(restTemplate.postForEntity(any(URI.class), any(HttpEntity.class), eq(OAuthTokenResponse.class)))
+		.thenReturn(ResponseEntity.ok(OAuthTokenResponse.builder().accessToken("access-token").expiresIn(3600).build()));
+	    when(restTemplate.postForEntity(any(URI.class), any(HttpEntity.class), eq(String.class)))
+		.thenReturn(new ResponseEntity<>("{}", HttpStatus.CREATED));
+	    when(commonProcessing.getSubDiagramNodeNames(batch)).thenReturn(Collections.emptyList());
+	    Decision decision = new Decision();
+	    decision.setName("Batch Decision");
+	    when(converter.createDecision(eq(batch), any())).thenReturn(decision);
+	    BatchInputService.CasTable table = BatchInputService.CasTable.parse("Public.SCORING_INPUT", null);
+	    when(batchInputService.columns("viya.example", "http", "access-token", table))
+		.thenReturn(tableExists ? Optional.of(List.of("amount")) : Optional.empty());
+	    BatchInputVariables rule = new BatchInputVariables(List.of("amount"), name -> name);
+	    when(batchInputService.applyTo(decision, List.of("amount"))).thenReturn(rule);
+	    ApplicationService service = new ApplicationService(restTemplate, mock(MarshallerWrapper.class), converter,
+		mock(ProcessNodeConverter.class), mock(SubDiagramNodeConverter.class), commonProcessing, treeUtil,
+		new MapStorage(), batchInputService);
+
+	    String result = service.createDiagram("viya.example", batch, "login", "password", "http",
+		"/folders/folders/@myFolder", "true", "Public.SCORING_INPUT", null);
+
+	    assertTrue(result.startsWith("Batch Decision migrated to ID successfully. Batch input table Public.SCORING_INPUT"), result);
+	    if (tableExists) {
+		verify(batchInputService).applyTo(decision, List.of("amount"));
+	    } else {
+		assertTrue(result.contains("was not found"), result);
+		verify(batchInputService, never()).applyTo(any(), any());
+	    }
+	}
+    }
+
+    @Test
     void clearsRequestStateAndStopsMigrationWhenRuleSetCreationFails() {
 	RestTemplate restTemplate = mock(RestTemplate.class);
 	CommonProcessing commonProcessing = mock(CommonProcessing.class);
@@ -121,7 +218,8 @@ class ApplicationServiceTest {
 
 	assertTrue(mapStorage.getNodeIdStepMap().isEmpty());
 	assertTrue(treeUtil.getObjIdToNodeIdMap().isEmpty());
-	verify(subDiagramNodeConverter, never()).getSubdiagrams(any(Batch.class));
+	// Subdiagrams are resolved before anything is written to Viya
+	verify(subDiagramNodeConverter).getSubdiagrams(batch);
 	verify(converter, never()).createDecision(any(Batch.class), any());
 	verify(restTemplate, never()).postForEntity(any(URI.class), any(HttpEntity.class), eq(String.class));
     }

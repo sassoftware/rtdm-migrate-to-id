@@ -131,7 +131,7 @@ class MultiSelectNodeConverterTest {
         List<Step> steps = new MultiSelectNodeConverter(commonProcessing)
                 .createConditionByFilter(multiSelectNode, decision);
 
-        assertEquals("RequestIntInput = ApplicationScore", steps.get(0).getConditionExpression());
+        assertEquals("IntInput = ApplicationScore", steps.get(0).getConditionExpression());
         verify(commonProcessing).createGlobalVariableForDataPicker(
                 "globals.ApplicationScore", "ApplicationScore", NUMERIC_CONSTANT, decision);
     }
@@ -171,9 +171,9 @@ class MultiSelectNodeConverterTest {
         List<Step> steps = new MultiSelectNodeConverter(commonProcessing)
             .createConditionByFilter(multiSelectNode, new Decision());
 
-        assertEquals("RequestIntInput = 1 and RequestDoubleInput = 0.1"
-                + " and RequestBooleanInput = 1 and DATEPART(RequestDateInput) = to_double(date '2026-09-17')"
-                + " and RequestStringInput = 'value'",
+        assertEquals("IntInput = 1 and DoubleInput = 0.1"
+                + " and BooleanInput = 1 and DATEPART(DateInput) = to_double(date '2026-09-17')"
+                + " and StringInput = 'value'",
             steps.get(0).getConditionExpression());
         }
 
@@ -207,8 +207,8 @@ class MultiSelectNodeConverterTest {
                 .createConditionByFilter(multiSelectNode, new Decision());
 
             // RTDM dates are ID datetimes: date parts and whole-date comparisons work on DATEPART
-            assertEquals("DAY(DATEPART(RequestDateInput)) = 1 and MONTH(DATEPART(RequestDateInput)) = 2"
-                    + " and YEAR(DATEPART(RequestDateInput)) = 2026 and DATEPART(RequestDateInput) = to_double(date '2026-09-17')",
+            assertEquals("DAY(DATEPART(DateInput)) = 1 and MONTH(DATEPART(DateInput)) = 2"
+                    + " and YEAR(DATEPART(DateInput)) = 2026 and DATEPART(DateInput) = to_double(date '2026-09-17')",
                 steps.get(0).getConditionExpression());
             }
 
@@ -232,7 +232,7 @@ class MultiSelectNodeConverterTest {
         List<Step> steps = new MultiSelectNodeConverter(commonProcessing)
                 .createConditionByFilter(multiSelectNode, new Decision());
 
-        assertEquals("RequestDoubleInput >= RequestBooleanInput and RequestDoubleInput <= RequestIntInput",
+        assertEquals("DoubleInput >= BooleanInput and DoubleInput <= IntInput",
                 steps.get(0).getConditionExpression());
     }
 
@@ -260,7 +260,7 @@ class MultiSelectNodeConverterTest {
         List<Step> steps = new MultiSelectNodeConverter(commonProcessing)
                 .createConditionByFilter(multiSelectNode, decision);
 
-        assertEquals("DATEPART(RequestDateInput) <= DATEPART(TodaysDateAndTime)", steps.get(0).getConditionExpression());
+        assertEquals("DATEPART(DateInput) <= DATEPART(TodaysDateAndTime)", steps.get(0).getConditionExpression());
         assertEquals(2, decision.getSignature().size());
         assertTrue(decision.getSignature().stream()
             .anyMatch(signature -> "TodaysDateAndTime".equals(signature.getName())));

@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -42,7 +43,7 @@ class ApplicationControllerTest {
     @Test
     void unmarshalsXmlAndAppliesMigrationDefaults() throws Exception {
         when(service.createDiagram(anyString(), any(Batch.class), anyString(), anyString(),
-                anyString(), anyString(), anyString())).thenReturn("Campaign migrated to ID successfully");
+                anyString(), anyString(), anyString(), any(), any())).thenReturn("Campaign migrated to ID successfully");
 
         mockMvc.perform(diagramRequest())
                 .andExpect(status().isCreated())
@@ -53,18 +54,31 @@ class ApplicationControllerTest {
 
         ArgumentCaptor<Batch> batch = ArgumentCaptor.forClass(Batch.class);
         verify(service).createDiagram(eq("viya.example"), batch.capture(), eq("login"), eq("password"),
-                eq("http"), eq("/folders/folders/@myFolder"), eq("true"));
+                eq("http"), eq("/folders/folders/@myFolder"), eq("true"), isNull(), isNull());
         assertNotNull(batch.getValue().getLogicalUnit());
     }
 
     @Test
     void forwardsExplicitMigrationOptions() throws Exception {
         mockMvc.perform(diagramRequest().param("protocol", "https")
-                .param("parentFolderUri", "/folders/folders/custom").param("useCrossBranchLinks", "false"))
+                .param("parentFolderUri", "/folders/folders/custom").param("useCrossBranchLinks", "false")
+                .param("batchInputTable", "Public.SCORING_INPUT").param("casServer", "cas-other"))
                 .andExpect(status().isCreated());
 
         verify(service).createDiagram(eq("viya.example"), any(Batch.class), eq("login"), eq("password"),
-                eq("https"), eq("/folders/folders/custom"), eq("false"));
+                eq("https"), eq("/folders/folders/custom"), eq("false"), eq("Public.SCORING_INPUT"), eq("cas-other"));
+    }
+
+    @Test
+    void appliesBatchInputsToAnExistingDecision() throws Exception {
+        when(service.applyBatchInputs("viya.example", "login", "password", "http", "Scoring Campaign",
+                "Public.SCORING_INPUT", null)).thenReturn("Decision 'Scoring Campaign' updated");
+
+        mockMvc.perform(post("/api/rtdm2id/apply-batch-inputs").param("baseIp", "viya.example")
+                .param("login", "login").param("password", "password").param("decisionName", "Scoring Campaign")
+                .param("batchInputTable", "Public.SCORING_INPUT").accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.dataBlock").value("Decision 'Scoring Campaign' updated"));
     }
 
     @ParameterizedTest
@@ -102,7 +116,7 @@ class ApplicationControllerTest {
     @Test
     void returnsErrorEnvelopeWhenAuthenticationFails() throws Exception {
         when(service.createDiagram(anyString(), any(Batch.class), anyString(), anyString(),
-                anyString(), anyString(), anyString())).thenThrow(new OAuthTokenException("Authentication failed"));
+                anyString(), anyString(), anyString(), any(), any())).thenThrow(new OAuthTokenException("Authentication failed"));
 
         mockMvc.perform(diagramRequest())
                 .andExpect(status().isBadRequest())

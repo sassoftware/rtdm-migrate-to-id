@@ -34,7 +34,6 @@ import static com.sas.rtdm2id.util.model.RTDM2IDConstants.DATAGRID_CONSTANT;
 import static com.sas.rtdm2id.util.model.RTDM2IDConstants.INPUT_DIRECTION;
 import static com.sas.rtdm2id.util.model.RTDM2IDConstants.OUTPUT_DIRECTION;
 import static com.sas.rtdm2id.util.model.RTDM2IDConstants.REGEXP;
-import static com.sas.rtdm2id.util.model.RTDM2IDConstants.SOURCE_EVENT;
 
 @Component
 public class Converter {
@@ -308,8 +307,8 @@ public class Converter {
     private void processEventVars(Decision decision
             , IBVariableDO ibVariableDO, String direction
             , ProcessNodeDataDO.Process.InputVariableList.IBVariableDO.Value value) {
-        commonProcessing.addNewSignatureItem(ibVariableDO, direction, decision,
-                INPUT_DIRECTION.equals(direction) ? SOURCE_EVENT : null);
+        // Request and reply variables are Decision terms under their own name (no source prefix)
+        commonProcessing.addNewSignatureItem(ibVariableDO, direction, decision, null);
         // Only variable references can point at a global variable; literal values have no ValueTypeVarInfoDO
         if (value != null && ibVariableDO.getValue() != null
                 && ibVariableDO.getValue().getValueTypeVarInfoDO() != null) {

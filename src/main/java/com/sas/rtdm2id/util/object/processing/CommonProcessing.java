@@ -61,6 +61,7 @@ public class CommonProcessing {
     private final RestTemplate restTemplate;
     private final MapStorage mapStorage;
     private final TreeUtil treeUtil;
+    private final ExistingRuleSets existingRuleSets;
 
     private static final String UNDERSCORE = "_";
     private static final String EMPTY_STRING = "";
@@ -72,6 +73,11 @@ public class CommonProcessing {
     // source types are used to type RuleSet input terms by their source rather than by the assigned variable.
     private final Map<String, CalculatedItemDO> calculatedItemsByName = new HashMap<>();
     private final Map<String, String> sourceDataTypes = new HashMap<>();
+    /** Lower-cased Decision terms of the Start node's request variables (see registerNodeOutputs). */
+    private final Set<String> requestTermNames = new HashSet<>();
+    /** See nodePrivateTerm: (node, lower-case name) -> term, and the terms handed out (lower case). Per migration. */
+    private final Map<String, String> nodePrivateTerms = new HashMap<>();
+    private final Set<String> usedNodePrivateTerms = new HashSet<>();
 
     @Value("${rtdm2id.consolidate-calculated-rulesets:true}")
     private boolean consolidateCalculatedRuleSets = true;
@@ -80,6 +86,7 @@ public class CommonProcessing {
         this.restTemplate = restTemplate;
         this.mapStorage = mapStorage;
         this.treeUtil = treeUtil;
+        this.existingRuleSets = new ExistingRuleSets(restTemplate, mapStorage);
     }
 
     public Map<String, Step> createRuleSets(Batch batch) {
@@ -106,7 +113,7 @@ public class CommonProcessing {
                 String name = requestVar.getName() != null && !requestVar.getName().isEmpty()
                     ? requestVar.getName() : requestVar.getPhysicalName();
                 if (name != null && requestVar.getTypeDescription() != null) {
-                    requestDataTypes.put(sanitizeVariableName(SOURCE_EVENT + "." + name).toLowerCase(Locale.ROOT),
+                    requestDataTypes.put(sanitizeVariableName(name).toLowerCase(Locale.ROOT),
                         getDatatypeOfVar(requestVar.getTypeDescription()).getValue());
                 }
             }
@@ -242,8 +249,12 @@ public class CommonProcessing {
                     step.setRuleSet(ruleSetStep);
                     mapStorage.getRuleSetStepMap().put(codeFile.getName(), step);
                     mapStorage.getRuleSetModifiedDate().put(codeFile.getName(), new Date(codeFile.getModifiedTimeStamp().toInstant().toEpochMilli()));
-                    mapStorage.getRuleSetIsUpdated().put(codeFile.getName(), true);
-                    mapStorage.getRuleSetIsActionUpdated().put(codeFile.getName(), true);
+                    // An existing RuleSet goes through the same writes as a new one: an empty one (e.g. left by a
+                    // migration that failed part-way) is written, one with content is checked instead of changed
+                    // (callPutRuleSet, addActionToRuleSet, verifyReusedRuleSets)
+                    existingRuleSets.load(codeFile.getName(), codeFile.getId());
+                    mapStorage.getRuleSetIsUpdated().put(codeFile.getName(), false);
+                    mapStorage.getRuleSetIsActionUpdated().put(codeFile.getName(), false);
                 }
             }
         } catch (Exception e) {
@@ -810,6 +821,11 @@ public class CommonProcessing {
     }
 
     public void addActionToRuleSet(RuleSetStep ruleSetForUpdate, Rule rule) {
+        if (existingRuleSets.isReused(ruleSetForUpdate.getName())
+                && !existingRuleSets.checkRule(ruleSetForUpdate.getName(), rule)) {
+            mapStorage.getRuleSetIsActionUpdated().put(ruleSetForUpdate.getName(), true);
+            return;
+        }
         try {
             ResponseEntity<Rule> responseEntity = restTemplate.exchange(
                     ViyaApi.createUri(mapStorage.getBaseIp(), "/businessRules/ruleSets/" + ruleSetForUpdate.getId() + "/rules", mapStorage.getProtocol()), HttpMethod.POST,
@@ -823,7 +839,30 @@ public class CommonProcessing {
         }
     }
 
+    /**
+     * Stops the migration when an existing RuleSet it reuses differs from what it produces. The Decision would not
+     * match its RuleSets (e.g. "Mapping ... is invalid" or "The ruleset contains no rules" in ID), and the existing
+     * content may have been edited in ID, so it is not overwritten.
+     */
+    public void verifyReusedRuleSets() {
+        Map<String, String> differences = existingRuleSets.differences();
+        if (differences.isEmpty()) {
+            return;
+        }
+        List<String> details = new ArrayList<>();
+        differences.forEach((name, difference) -> details.add(name + " " + difference));
+        throw new IllegalStateException("Existing RuleSet(s) differ from what this migration produces and were not changed: "
+            + String.join("; ", details) + ". They were probably left by an earlier migration of this diagram or edited"
+            + " in ID. Delete them (and any Decision that uses them) or move them out of the target folder, then"
+            + " migrate again.");
+    }
+
     public void callPutRuleSet(RuleSetStep ruleSetForUpdate, RuleSet ruleSet) {
+        if (existingRuleSets.isReused(ruleSetForUpdate.getName())) {
+            existingRuleSets.checkSignature(ruleSetForUpdate.getName(), ruleSet);
+            mapStorage.getRuleSetIsUpdated().put(ruleSetForUpdate.getName(), true);
+            return;
+        }
         try {
             Date modifiedDate = mapStorage.getRuleSetModifiedDate().get(ruleSetForUpdate.getName());
             ResponseEntity<RuleSet> responseEntity = restTemplate.exchange(
@@ -860,11 +899,13 @@ public class CommonProcessing {
         List<Action> actionList = new ArrayList<>();
 
         IBVariableDOMapperImpl mapper = new IBVariableDOMapperImpl();
+        Set<String> assignedTerms = assignedRuleSetTerms(ibVariableDOs.stream()
+            .map(ReplyNodeDataDO.EventReply.ReplyVars.IBVariableDO::getName).toList());
 
         for (ReplyNodeDataDO.EventReply.ReplyVars.IBVariableDO ibVariableDO : ibVariableDOs) {
             IBVariableDO ibVariableDOInner = mapper.ibVariableDoGet(ibVariableDO);
             addMapping(ibVariableDOInner, OUTPUT_DIRECTION, step, true, decision);
-            addAction(ibVariableDOInner, actionList, signatureList, step, decision);
+            addAction(ibVariableDOInner, actionList, signatureList, step, decision, assignedTerms);
 
             Signature signature = new Signature();
             signature.setDataType(getDatatypeOfVar(ibVariableDO.getTypeDescription()).getValue());
@@ -896,6 +937,15 @@ public class CommonProcessing {
     }
 
     public void addAction(IBVariableDO ibVariableDO, List<Action> actionList, List<Signature> signatureList, Step step, Decision decision) {
+        addAction(ibVariableDO, actionList, signatureList, step, decision, assignedRuleSetTerms(List.of(ibVariableDO.getName())));
+    }
+
+    /**
+     * @param assignedTerms every term the RuleSet assigns (see {@link #assignedRuleSetTerms}); a source term with one of
+     *                      these names gets its own term (see {@link #distinctFromAssignedTerms})
+     */
+    public void addAction(IBVariableDO ibVariableDO, List<Action> actionList, List<Signature> signatureList, Step step,
+            Decision decision, Set<String> assignedTerms) {
         Action action = new Action();
         action.setType("complex");
         String value = "";
@@ -905,7 +955,9 @@ public class CommonProcessing {
                 if ("Missing".equals(varInfoName)) {
                     value = "''";
                 } else {
-                    value = sanitizeAndReduceVariableName(buildVariableName(ibVariableDO.getValue().getValueTypeVarInfoDO()));
+                    value = distinctFromAssignedTerms(
+                        sanitizeAndReduceVariableName(buildVariableName(ibVariableDO.getValue().getValueTypeVarInfoDO())),
+                        assignedTerms);
                     Signature signature = new Signature();
                     ValueTypeVarInfoDO reference = ibVariableDO.getValue().getValueTypeVarInfoDO();
                     // Type the input term by its source, not by the variable it is assigned to, so the same source
@@ -926,7 +978,11 @@ public class CommonProcessing {
                     signature.setDirection(INPUT_DIRECTION);
 
                     checkSignatureTermForDuplicate(INPUT_DIRECTION, signatureList, signature);
-                    addMapping(ibVariableDO, INPUT_DIRECTION, step, true, decision);
+                    Mapping sourceMapping = new Mapping();
+                    sourceMapping.setDirection(Mapping.DirectionEnum.INPUT);
+                    setMappingNameFields(sourceMapping, ibVariableDO);
+                    sourceMapping.setStepTermName(distinctFromAssignedTerms(sourceMapping.getStepTermName(), assignedTerms));
+                    checkMappingForDuplicate(sourceMapping, step);
                 }
             } else if (ibVariableDO.getValue().getDoubleValue() != null) {
                 value = ibVariableDO.getValue().getDoubleValue();
@@ -1088,11 +1144,11 @@ public class CommonProcessing {
     }
 
     /**
-     * The Decision term a Start request variable is declared as (see Converter.createDecision), e.g. {@code RequestX}.
-     * A parent's sub-decision step maps the child's inputs under these names.
+     * The Decision term a Start request variable is declared as (see Converter.createDecision): its own name, without a
+     * source prefix, e.g. {@code X}. A parent's sub-decision step maps the child's inputs under these names.
      */
     public String requestTermName(String rtdmName) {
-        return sanitizeVariableName(changeVariableNameToFormat(SOURCE_EVENT + "." + rtdmName));
+        return sanitizeVariableName(changeVariableNameToFormat(rtdmName));
     }
 
     public void addNewSignatureItem(VarRef varRef, String direction, Decision decision) {
@@ -1220,6 +1276,10 @@ public class CommonProcessing {
     }
 
     public boolean isProcessNotDataProcess(String processTypeDescription) {
+        return notDataProcess(processTypeDescription);
+    }
+
+    private static boolean notDataProcess(String processTypeDescription) {
         return CUSTOM_CONSTANT.equals(processTypeDescription)
                 || BUSINESS_RULES_CONSTANT.equals(processTypeDescription)
                 || GROOVY_CONSTANT.equals(processTypeDescription)
@@ -1237,19 +1297,68 @@ public class CommonProcessing {
      */
     public static boolean isAssignedInInputValues(ProcessNodeDataDO.Process.InputVariableList.IBVariableDO input) {
         String type = input.getTypeDescription();
-        boolean grid = type != null && (type.contains("list") || DATAGRID_CONSTANT.equalsIgnoreCase(type)
-            || DATAGRID_CONSTANT_SID.equalsIgnoreCase(type));
+        boolean grid = type != null && isGridType(type);
         if (!grid) {
             return true;
         }
+        return isCalculatedReference(input);
+    }
+
+    /**
+     * Whether the node's {@code _input_values} RuleSet assigns this input of {@code process}. In addition to
+     * {@link #isAssignedInInputValues(ProcessNodeDataDO.Process.InputVariableList.IBVariableDO)}, an input whose value
+     * is another variable (other than a calculated data item) is not assigned: the code file step reads that variable
+     * itself (ProcessNodeConverter.addScalarInputMapping), so a copy in the RuleSet, which has to go to a term of the
+     * node's own to leave the source unchanged, would never be read. The exception is an in/out parameter, whose
+     * input value the RuleSet copies into the parameter's output term (see {@link #isInOutParameter}).
+     */
+    public static boolean isAssignedInInputValues(ProcessNodeDataDO.Process process,
+            ProcessNodeDataDO.Process.InputVariableList.IBVariableDO input) {
+        if (!isAssignedInInputValues(input)) {
+            return false;
+        }
+        if (!readsVariable(input)) {
+            return true;
+        }
+        return process != null && isInOutParameter(process, input.getName());
+    }
+
+    /** Whether an input's value is another variable that is not a calculated data item. */
+    public static boolean readsVariable(ProcessNodeDataDO.Process.InputVariableList.IBVariableDO input) {
+        ValueTypeVarInfoDO reference = input.getValue() == null ? null : input.getValue().getValueTypeVarInfoDO();
+        return reference != null && !isCalculatedReference(input);
+    }
+
+    private static boolean isCalculatedReference(ProcessNodeDataDO.Process.InputVariableList.IBVariableDO input) {
         ValueTypeVarInfoDO reference = input.getValue() == null ? null : input.getValue().getValueTypeVarInfoDO();
         return reference != null && reference.getVarInfoId() != null
             && reference.getVarInfoId().startsWith(CALCULATED_DATA_ITEMS_FOLDER + ".");
     }
 
+    private static boolean isGridType(String type) {
+        return type.contains("list") || DATAGRID_CONSTANT.equalsIgnoreCase(type) || DATAGRID_CONSTANT_SID.equalsIgnoreCase(type);
+    }
+
+    /**
+     * Whether a scalar input of a (non-data) process is also one of its scalar outputs by name: one in_out parameter of
+     * the code file (see ProcessNodeConverter.inOutOutputTerms).
+     */
+    public static boolean isInOutParameter(ProcessNodeDataDO.Process process, String inputName) {
+        if (inputName == null || !notDataProcess(process.getProcessTypeDescription())
+                || process.getInputVariableList() == null || process.getOutputVariableList() == null) {
+            return false;
+        }
+        boolean scalarInput = process.getInputVariableList().getIbVariableDOs().stream().anyMatch(input ->
+            inputName.equals(input.getName()) && input.getTypeDescription() != null
+                && !isGridType(input.getTypeDescription()));
+        return scalarInput && process.getOutputVariableList().getIbVariableDOs().stream().anyMatch(output ->
+            inputName.equals(output.getName()) && output.getTypeDescription() != null
+                && !isGridType(output.getTypeDescription()));
+    }
+
     public static boolean hasInputValuesRuleSet(ProcessNodeDataDO.Process process) {
-        return process.getInputVariableList() != null
-            && process.getInputVariableList().getIbVariableDOs().stream().anyMatch(CommonProcessing::isAssignedInInputValues);
+        return process.getInputVariableList() != null && process.getInputVariableList().getIbVariableDOs().stream()
+            .anyMatch(input -> isAssignedInInputValues(process, input));
     }
 
     public boolean isProcessDataProcess(String processTypeDescription) {
@@ -1361,6 +1470,74 @@ public class CommonProcessing {
         String name = buildVariableName(ibVariableDO.getValue().getValueTypeVarInfoDO());
         mapping.setStepTermName(sanitizeAndReduceVariableName(changeVariableNameToFormat(name)));
         mapping.setTargetDecisionTermName(sanitizeVariableName(changeVariableNameToFormat(name)));
+    }
+
+    public boolean isRequestTerm(String term) {
+        return term != null && requestTermNames.contains(term.toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * The Decision term holding a process input's literal, calculated or unset value, which the node's
+     * {@code _input_values} RuleSet writes and its code file step reads: {@code term}, the input's own name, unless a
+     * request variable has that name. Request variables have no source prefix, so writing the input there would
+     * overwrite the caller's value; the input then gets a term of its own node ({@link #nodePrivateTerm}, e.g.
+     * {@code Amount_1}).
+     *
+     * @param inputValuesRuleSetName the node's {@code _input_values} RuleSet, null when it has none (term is kept)
+     */
+    public String processInputValueTerm(String term, String inputValuesRuleSetName, String inputName) {
+        if (inputValuesRuleSetName == null || !isRequestTerm(term)) {
+            return term;
+        }
+        return nodePrivateTerm(inputValuesRuleSetName, inputName);
+    }
+
+    /**
+     * A Decision term of one node's own for a value named {@code name}: {@code <name>_<n>}, numbered per name in the
+     * order nodes are converted ({@code Amount_1}, {@code Amount_2}, ...). The same node and name always get the same
+     * term, and a number already taken by a request variable or a node output term is skipped. These terms only connect
+     * a node's steps within the Decision; RuleSets never contain them, so the numbering does not affect reused RuleSets.
+     *
+     * @param nodeKey identifies the node, e.g. its {@code _input_values} RuleSet name
+     */
+    public String nodePrivateTerm(String nodeKey, String name) {
+        String base = sanitizeVariableName(name);
+        return nodePrivateTerms.computeIfAbsent(nodeKey + '\u0000' + base.toLowerCase(Locale.ROOT), key -> {
+            int number = 1;
+            String term = base + "_" + number;
+            while (!usedNodePrivateTerms.add(term.toLowerCase(Locale.ROOT)) || isRequestTerm(term) || isNodeOutputTerm(term)) {
+                term = base + "_" + ++number;
+            }
+            return term;
+        });
+    }
+
+    private boolean isNodeOutputTerm(String term) {
+        return mapStorage.getNodeOutputReferences().values().stream().anyMatch(term::equalsIgnoreCase);
+    }
+
+    /** The RuleSet terms (lower case) of the variables an {@code _input_values} or reply RuleSet assigns. */
+    public Set<String> assignedRuleSetTerms(Collection<String> assignedNames) {
+        Set<String> terms = new HashSet<>();
+        for (String name : assignedNames) {
+            if (name != null && !name.isEmpty()) {
+                terms.add(sanitizeAndReduceVariableName(name).toLowerCase(Locale.ROOT));
+            }
+        }
+        return terms;
+    }
+
+    /**
+     * The RuleSet term that reads a source value (see addAction). Request variables have no source prefix, so a source
+     * can have the same name as a term the RuleSet assigns, e.g. {@code TRANSACTIONID = TransactionID} or a
+     * sub-decision input {@code Amount = Amount}. RuleSet terms and step mappings are matched case-insensitively, so
+     * the two would merge into one term and the assignment would be lost; the source then gets its own term.
+     */
+    private String distinctFromAssignedTerms(String sourceTerm, Set<String> assignedTerms) {
+        if (assignedTerms.contains(sourceTerm.toLowerCase(Locale.ROOT))) {
+            return sanitizeAndReduceVariableName(sourceTerm + "_in");
+        }
+        return sourceTerm;
     }
 
     public String makeCalculatedDataItemRuleSetName(CalculatedItemDO calculatedItemDO) {
@@ -1623,7 +1800,8 @@ public class CommonProcessing {
             switch (source) {
                 case "inputVariables":
                 case EVENTS_FOLDER:
-                    targetName = SOURCE_EVENT + "." + referencedName;
+                    // Request variables are Decision terms under their own name (no source prefix)
+                    targetName = referencedName;
                     break;
                 case CALCULATED_DATA_ITEMS_FOLDER:
                     targetName = SOURCE_CALCULATED_DATA_ITEM + "." + referencedName;
@@ -1833,13 +2011,16 @@ public class CommonProcessing {
                 // VarInfoId is the only way to uniquely identify an upstream node variable in RTDM
                 variableName = valueTypeVarInfoDO.getVarInfoId();
                 break;
+            case SOURCE_EVENT:
+                // Request variables are Decision terms under their own name (no source prefix). Example: ClientId
+                variableName = requestVariableName(valueTypeVarInfoDO);
+                break;
             case SOURCE_CALCULATED_DATA_ITEM:
             case SOURCE_CELL:
-            case SOURCE_EVENT:
             case SOURCE_GLOBAL:
             case SOURCE_IDENTIFIER:
             case SOURCE_RUNTIME:
-                // Examples: Request.ClientId, Global.MAX_SEGMENTS, Identifier.CustId, Cell.Code, Runtime.Event Identity,
+                // Examples: Global.MAX_SEGMENTS, Identifier.CustId, Cell.Code, Runtime.Event Identity,
                 // CalculatedDataItem.CalculateCost
                 variableName = getVariableNameFromValueTypeVarInfoDO(valueTypeVarInfoDO);
                 break;
@@ -1931,6 +2112,18 @@ public class CommonProcessing {
         return variableName;
     }
 
+    private static String requestVariableName(ValueTypeVarInfoDO valueTypeVarInfoDO) {
+        if (valueTypeVarInfoDO.getVarName() != null) {
+            return valueTypeVarInfoDO.getVarName();
+        }
+        if (valueTypeVarInfoDO.getVarInfoPhysicalName() != null) {
+            return valueTypeVarInfoDO.getVarInfoPhysicalName();
+        }
+        // events.<name> / inputVariables.<name>
+        String id = valueTypeVarInfoDO.getVarInfoId();
+        return id == null ? null : id.substring(id.indexOf('.') + 1);
+    }
+
     private String getVariableNameFromValueTypeVarInfoDO(ValueTypeVarInfoDO valueTypeVarInfoDO) {
         return getSourceName(valueTypeVarInfoDO) + "." + 
             (valueTypeVarInfoDO.getVarName() !=null 
@@ -1990,8 +2183,17 @@ public class CommonProcessing {
         Map<String, String> outputs = mapStorage.getNodeOutputReferences();
         outputs.clear();
         mapStorage.getNodeOutputDataTypes().clear();
+        requestTermNames.clear();
+        nodePrivateTerms.clear();
+        usedNodePrivateTerms.clear();
         if (batch == null || batch.getLogicalUnit() == null) {
             return;
+        }
+        for (StartNodeDataDO.Event.RequestVars.IBVariableDO variable : startRequestVariables(batch.getLogicalUnit().getStartNodeDataDO())) {
+            String name = variable.getName() != null && !variable.getName().isEmpty() ? variable.getName() : variable.getPhysicalName();
+            if (name != null) {
+                requestTermNames.add(requestTermName(name).toLowerCase(Locale.ROOT));
+            }
         }
         // An identifier fed by a Start request variable lives in that request variable's term: the caller supplies the
         // initial value and processes linked to the identifier overwrite it, as RTDM does. Other identifiers have their
@@ -2000,7 +2202,7 @@ public class CommonProcessing {
             String identifier = variable.getIdentifier() == null ? null : variable.getIdentifier().getName();
             String name = variable.getName() != null && !variable.getName().isEmpty() ? variable.getName() : variable.getPhysicalName();
             if (identifier != null && !identifier.isBlank() && name != null) {
-                outputs.putIfAbsent(IDENTIFIERS_FOLDER + "." + identifier, SOURCE_EVENT + "." + name);
+                outputs.putIfAbsent(IDENTIFIERS_FOLDER + "." + identifier, name);
             }
         }
         for (ProcessNodeDataDO node : batch.getLogicalUnit().getProcessNodeDataDOs()) {
@@ -2197,10 +2399,10 @@ public class CommonProcessing {
     }
 
     /**
-     * The source-qualified name the Decision signature uses for a request ({@code events.X} / {@code inputVariables.X}
-     * -> {@code Request.X}), global ({@code globals.X} -> {@code Global.X}) or calculated item
+     * The name the Decision signature uses for a request ({@code events.X} / {@code inputVariables.X} -> {@code X}, no
+     * source prefix), global ({@code globals.X} -> {@code Global.X}) or calculated item
      * ({@code calculatedDataItems.X} -> {@code CalculatedDataItem.X}) variable id; null for any other id. Callers
-     * sanitize the result (e.g. {@code RequestX}). Resolving these from the id alone keeps names independent of the
+     * sanitize the result (e.g. {@code GlobalX}). Resolving these from the id alone keeps names independent of the
      * order in which nodes are converted.
      */
     public static String sourceQualifiedName(String varInfoId) {
@@ -2209,15 +2411,24 @@ public class CommonProcessing {
         }
         String folder = varInfoId.substring(0, varInfoId.indexOf('.'));
         String name = varInfoId.substring(varInfoId.indexOf('.') + 1);
+        if (name.isEmpty()) {
+            return null;
+        }
         String source = switch (folder) {
-            case EVENTS_FOLDER, "inputVariables" -> SOURCE_EVENT;
+            case EVENTS_FOLDER, "inputVariables" -> {
+                // Request variables are Decision terms under their own name
+                yield EMPTY_STRING;
+            }
             case GLOBALS_FOLDER -> SOURCE_GLOBAL;
             case CALCULATED_DATA_ITEMS_FOLDER -> SOURCE_CALCULATED_DATA_ITEM;
             // Written by the process/subdiagram outputs linked to the identifier (see registerNodeOutputs)
             case IDENTIFIERS_FOLDER -> SOURCE_IDENTIFIER;
             default -> null;
         };
-        return source == null || name.isEmpty() ? null : source + "." + name;
+        if (source == null) {
+            return null;
+        }
+        return source.isEmpty() ? name : source + "." + name;
     }
 
     public List<String> getSubDiagramNodeNames(final Batch batch) {

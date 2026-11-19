@@ -53,6 +53,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -140,13 +141,15 @@ public class ProcessNodeConverter {
         boolean hasInputValues = hasInputs && CommonProcessing.hasInputValuesRuleSet(process);
         if (process != null) {
             if (hasInputs) {
-                processCustomObjectInputMapping(processNodeDataDO, decision, stepList, step);
+                processCustomObjectInputMapping(processNodeDataDO, decision, stepList, step,
+                    hasInputValues && inputValuesStep != null ? inputValuesStep.getRuleSet().getName() : null);
             }
             // In/out parameters are loaded into their output term by the _input_values RuleSet, so it must exist
             Map<String, String> inOutTerms = hasInputValues && inputValuesStep != null
                 ? inOutOutputTerms(processNodeDataDO.getNodeName(), process) : Map.of();
             if (hasInputValues) {
-                updateRuleSet(process.getInputVariableList(), inputValuesStep, decision, inOutTerms);
+                updateRuleSet(process.getInputVariableList(), inputValuesStep, decision, inOutTerms,
+                    input -> CommonProcessing.isAssignedInInputValues(process, input));
             }
             if (process.getOutputVariableList() != null) {
                 if (commonProcessing.isProcessNotDataProcess(process.getProcessTypeDescription()) || !isDataProcessReturnDataGrid(process)) {
@@ -243,13 +246,8 @@ public class ProcessNodeConverter {
                 || process.getInputVariableList() == null || process.getOutputVariableList() == null) {
             return terms;
         }
-        Set<String> inputs = new HashSet<>();
-        process.getInputVariableList().getIbVariableDOs().stream()
-            .filter(input -> input.getName() != null && CommonProcessing.isAssignedInInputValues(input)
-                && !isGrid(input.getTypeDescription()))
-            .forEach(input -> inputs.add(input.getName()));
         for (ProcessNodeDataDO.Process.OutputVariableList.IBVariableDO output : process.getOutputVariableList().getIbVariableDOs()) {
-            if (output.getName() != null && inputs.contains(output.getName()) && !isGrid(output.getTypeDescription())) {
+            if (CommonProcessing.isInOutParameter(process, output.getName()) && !terms.containsKey(output.getName())) {
                 terms.put(output.getName(), commonProcessing.nodeOutputTermName(CommonProcessing.nodeOutputId(nodeName,
                     CommonProcessing.outputReferencePrefix(process), output.getName())));
             }
@@ -257,21 +255,18 @@ public class ProcessNodeConverter {
         return terms;
     }
 
-    private boolean isGrid(String typeDescription) {
-        return typeDescription == null || typeDescription.contains("list")
-            || SignatureTerm.DataTypeEnum.DATAGRID.equals(commonProcessing.getDatatypeOfVar(typeDescription));
-    }
-
     public void updateRuleSet(ProcessNodeDataDO.Process.InputVariableList inputVariableList, Step step, Decision decision) {
-        updateRuleSet(inputVariableList, step, decision, Map.of());
+        updateRuleSet(inputVariableList, step, decision, Map.of(),
+            input -> CommonProcessing.isAssignedInInputValues(null, input));
     }
 
     /**
      * @param inOutTerms in/out parameters (see {@link #inOutOutputTerms}): after its input is assigned, each is copied
      *                   into {@code <name>_out}, which is written to the parameter's output term
+     * @param assigned   the inputs the RuleSet assigns (CommonProcessing.isAssignedInInputValues(process, input))
      */
     private void updateRuleSet(ProcessNodeDataDO.Process.InputVariableList inputVariableList, Step step, Decision decision,
-            Map<String, String> inOutTerms) {
+            Map<String, String> inOutTerms, Predicate<ProcessNodeDataDO.Process.InputVariableList.IBVariableDO> assigned) {
         RuleSet ruleSet = new RuleSet();
         Rule rule = new Rule();
 
@@ -284,9 +279,12 @@ public class ProcessNodeConverter {
 
         if (ibVariableDOs != null && !ibVariableDOs.isEmpty()) {
             boolean ruleUpdated = false;
+            Set<String> assignedTerms = commonProcessing.assignedRuleSetTerms(ibVariableDOs.stream()
+                .filter(assigned)
+                .map(ProcessNodeDataDO.Process.InputVariableList.IBVariableDO::getName).toList());
 
             for (ProcessNodeDataDO.Process.InputVariableList.IBVariableDO ibVariableDO : ibVariableDOs) {
-                if (!CommonProcessing.isAssignedInInputValues(ibVariableDO)) {
+                if (!assigned.test(ibVariableDO)) {
                     continue;
                 }
                 Signature signature = new Signature();
@@ -296,7 +294,8 @@ public class ProcessNodeConverter {
                 signature.setDirection(IN_OUT_DIRECTION);
                 commonProcessing.checkSignatureTermForDuplicate(IN_OUT_DIRECTION, signatureList, signature);
 
-                commonProcessing.addAction(mapper.ibVariableDoGet(ibVariableDO), actionList, signatureList, step, decision);
+                commonProcessing.addAction(mapper.ibVariableDoGet(ibVariableDO), actionList, signatureList, step, decision,
+                    assignedTerms);
                 String inOutTerm = inOutTerms.get(ibVariableDO.getName());
                 if (inOutTerm != null) {
                     Signature result = new Signature();
@@ -324,9 +323,13 @@ public class ProcessNodeConverter {
                 if (scalarAssignment || calculatedReference) {
                     Mapping assignedValueMapping = new Mapping();
                     assignedValueMapping.setStepTermName(signature.getName());
-                    String assignedValueName = reference != null && !calculatedReference
-                        ? ruleSetForUpdate.getName() + "_" + ibVariableDO.getName() : ibVariableDO.getName();
-                    assignedValueMapping.setTargetDecisionTermName(commonProcessing.sanitizeVariableName(assignedValueName));
+                    // A variable reference is only assigned here for an in/out parameter, whose value goes on to the
+                    // output term; the assigned copy gets a term of the node's own so its source stays unchanged
+                    String assignedValueTerm = reference != null && !calculatedReference
+                        ? commonProcessing.nodePrivateTerm(ruleSetForUpdate.getName(), ibVariableDO.getName())
+                        : commonProcessing.processInputValueTerm(commonProcessing.sanitizeVariableName(ibVariableDO.getName()),
+                            ruleSetForUpdate.getName(), ibVariableDO.getName());
+                    assignedValueMapping.setTargetDecisionTermName(assignedValueTerm);
                     assignedValueMapping.setDirection(Mapping.DirectionEnum.INOUT);
                     commonProcessing.checkMappingForDuplicate(assignedValueMapping, step);
                     SignatureTerm assignedValue = new SignatureTerm();
@@ -734,9 +737,18 @@ public class ProcessNodeConverter {
 
         ds2code = convertDs2PackageToIdFormat(ds2code, modelName);
         if (MODEL_CONSTANT.equals(processTypeDescription)) {
-            ds2code = "// Model from RTDM: " + modelName + NEW_LINE_STRING + ds2code;
+            ds2code = modelHeader(modelName) + NEW_LINE_STRING + ds2code;
         }
         return ds2code;
+    }
+
+    /**
+     * The comment put before a model's package. It precedes the package, where CAS DS2 (a Scoring test) does not accept
+     * a {@code //} comment ("Parse encountered '/' when expecting one of: DATA TABLE"), so it is a block comment.
+     */
+    static String modelHeader(String modelName) {
+        String name = modelName == null ? "" : modelName.replace("*/", "* /").replace("/*", "/ *");
+        return "/* Model from RTDM: " + name + " */";
     }
 
     /**
@@ -1280,7 +1292,12 @@ public class ProcessNodeConverter {
         commonProcessing.checkSignatureTermForDuplicate("none", decision, term);
     }
 
-    private void processCustomObjectInputMapping(ProcessNodeDataDO processNodeDataDO, Decision decision, List<Step> stepList, Step step) {
+    /**
+     * @param inputValuesRuleSetName the node's {@code _input_values} RuleSet, which writes literal, calculated and unset
+     *                               input values (see CommonProcessing.processInputValueTerm); null when there is none
+     */
+    private void processCustomObjectInputMapping(ProcessNodeDataDO processNodeDataDO, Decision decision, List<Step> stepList,
+            Step step, String inputValuesRuleSetName) {
         ProcessNodeDataDO.Process process = processNodeDataDO.getProcess();
         
         IBVariableDOMapperImpl mapper = new IBVariableDOMapperImpl();
@@ -1296,11 +1313,13 @@ public class ProcessNodeConverter {
                     if (ibVariableDO.getTypeDescription().contains("list")) {
                         addListInputMapping(ibVariableDO, step, decision);
                     } else {
-                        commonProcessing.addMapping(ibVariableDOMapped, INPUT_DIRECTION, step, false, decision);
-                        commonProcessing.addNewSignatureItem(ibVariableDOMapped, "none", decision, null);
+                        addScalarInputMapping(ibVariableDOMapped, valueTypeVarInfoDO == null, step, decision,
+                            inputValuesRuleSetName);
                     }
                 } else {
-                    commonProcessing.addMapping(varOriginalName, varOriginalName, step, false);
+                    commonProcessing.addMapping(commonProcessing.processInputValueTerm(
+                        commonProcessing.sanitizeVariableName(commonProcessing.changeVariableNameToFormat(varOriginalName)),
+                        inputValuesRuleSetName, varOriginalName), varOriginalName, step, false);
                 }
                 if (valueTypeVarInfoDO != null) {
                     VarRef varRef = VarRefMapper.VAR_REF_MAPPER.varRefGet(valueTypeVarInfoDO);
@@ -1311,11 +1330,42 @@ public class ProcessNodeConverter {
                 if (ibVariableDO.getTypeDescription().contains("list")) {
                     addListInputMapping(ibVariableDO, step, decision);
                 } else {
-                    commonProcessing.addMapping(ibVariableDOMapped, INPUT_DIRECTION, step, false, decision);
-                    commonProcessing.addNewSignatureItem(ibVariableDOMapped, "none", decision, null);
+                    addScalarInputMapping(ibVariableDOMapped, true, step, decision, inputValuesRuleSetName);
                 }
             }
         }
+    }
+
+    /**
+     * Maps a scalar code file input. A variable reference is read from its source; a literal or unset value from the
+     * term the {@code _input_values} RuleSet writes it to (CommonProcessing.processInputValueTerm). The input's own
+     * name is declared as before, except where it is a request variable's term: declaring it again would turn that
+     * request input into an in/out term.
+     */
+    private void addScalarInputMapping(IBVariableDO input, boolean valueFromInputValues, Step step, Decision decision,
+            String inputValuesRuleSetName) {
+        String term = commonProcessing.sanitizeVariableName(commonProcessing.changeVariableNameToFormat(input.getName()));
+        String valueTerm = valueFromInputValues
+            ? commonProcessing.processInputValueTerm(term, inputValuesRuleSetName, input.getName()) : term;
+        if (valueTerm.equals(term)) {
+            commonProcessing.addMapping(input, INPUT_DIRECTION, step, false, decision);
+            if (valueFromInputValues || !commonProcessing.isRequestTerm(term)) {
+                commonProcessing.addNewSignatureItem(input, "none", decision, null);
+            }
+            return;
+        }
+        Mapping mapping = new Mapping();
+        mapping.setDirection(Mapping.DirectionEnum.INPUT);
+        mapping.setStepTermName(commonProcessing.sanitizeAndReduceVariableName(input.getName()));
+        mapping.setTargetDecisionTermName(valueTerm);
+        commonProcessing.checkMappingForDuplicate(mapping, step);
+        SignatureTerm signatureTerm = new SignatureTerm();
+        signatureTerm.setName(valueTerm);
+        signatureTerm.setDataType(commonProcessing.getDatatypeOfVar(input.getTypeDescription()));
+        if (SignatureTerm.DataTypeEnum.DATAGRID.equals(signatureTerm.getDataType())) {
+            signatureTerm.setDataGridExtension(new ArrayList<>());
+        }
+        commonProcessing.checkSignatureTermForDuplicate(NONE_DIRECTION, decision, signatureTerm);
     }
 
     private void processCustomObjectMapping(String nodeName, ProcessNodeDataDO.Process process, Step step, Decision decision,

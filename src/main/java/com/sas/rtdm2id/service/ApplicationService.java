@@ -5,6 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 package com.sas.rtdm2id.service;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sas.rtdm2id.dao.MapStorage;
 import com.sas.rtdm2id.exception.ClientIdException;
@@ -23,6 +24,7 @@ import com.sas.rtdm2id.util.tree.impl.GenericTree;
 import com.sas.rtdm2id.util.tree.impl.TreeUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.ResponseEntity;
@@ -45,6 +47,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 @Service
 public class ApplicationService {
@@ -57,6 +60,8 @@ public class ApplicationService {
     private final CommonProcessing commonProcessing;
     private final TreeUtil treeUtil;
     private final MapStorage mapStorage;
+    private final BatchInputService batchInputService;
+    private final RuleSetVersionService ruleSetVersionService;
     Map<List<String>, OAuthTokenResponse> oAuthTokenResponseMap = new HashMap<>();
     Map<List<String>, Instant> expirationTimeMap = new HashMap<>();
 
@@ -69,6 +74,22 @@ public class ApplicationService {
     String decisionJsonPath = "decision.json";
 
     public ApplicationService(RestTemplate restTemplate, MarshallerWrapper marshallerWrapper, Converter converter, ProcessNodeConverter processNodeConverter, SubDiagramNodeConverter subDiagramNodeConverter, CommonProcessing commonProcessing, TreeUtil treeUtil, MapStorage mapStorage) {
+        this(restTemplate, marshallerWrapper, converter, processNodeConverter, subDiagramNodeConverter, commonProcessing,
+            treeUtil, mapStorage, new BatchInputService(restTemplate, commonProcessing, new RuleSetVersionService(restTemplate)),
+            new RuleSetVersionService(restTemplate));
+    }
+
+    public ApplicationService(RestTemplate restTemplate, MarshallerWrapper marshallerWrapper, Converter converter, ProcessNodeConverter processNodeConverter, SubDiagramNodeConverter subDiagramNodeConverter, CommonProcessing commonProcessing, TreeUtil treeUtil, MapStorage mapStorage,
+            BatchInputService batchInputService) {
+        this(restTemplate, marshallerWrapper, converter, processNodeConverter, subDiagramNodeConverter, commonProcessing,
+            treeUtil, mapStorage, batchInputService, new RuleSetVersionService(restTemplate));
+    }
+
+    @Autowired
+    public ApplicationService(RestTemplate restTemplate, MarshallerWrapper marshallerWrapper, Converter converter, ProcessNodeConverter processNodeConverter, SubDiagramNodeConverter subDiagramNodeConverter, CommonProcessing commonProcessing, TreeUtil treeUtil, MapStorage mapStorage,
+            BatchInputService batchInputService, RuleSetVersionService ruleSetVersionService) {
+        this.batchInputService = batchInputService;
+        this.ruleSetVersionService = ruleSetVersionService;
         this.restTemplate = restTemplate;
         this.marshallerWrapper = marshallerWrapper;
         this.converter = converter;
@@ -153,19 +174,65 @@ public class ApplicationService {
     }
 
     public String createDiagram(String baseIp, Batch batch, String login, String password, String protocol, String parentFolderUri, String useCrossBranchLinks) {
+        return createDiagram(baseIp, batch, login, password, protocol, parentFolderUri, useCrossBranchLinks, null, null);
+    }
+
+    /**
+     * @param batchInputTable optional {@code <caslib>.<table>}: the Decision's inputs are restricted to the table's
+     *                        columns (see BatchInputVariables). If the table does not exist (yet), the Decision keeps
+     *                        all Start variables as inputs and the result says so; apply it later with
+     *                        {@link #applyBatchInputs}.
+     * @param casServer       the CAS server of batchInputTable, default cas-shared-default
+     */
+    public String createDiagram(String baseIp, Batch batch, String login, String password, String protocol, String parentFolderUri, String useCrossBranchLinks,
+            String batchInputTable, String casServer) {
         try {
-            return migrateDiagram(baseIp, batch, login, password, protocol, parentFolderUri, useCrossBranchLinks);
+            return migrateDiagram(baseIp, batch, login, password, protocol, parentFolderUri, useCrossBranchLinks,
+                batchInputTable, casServer);
         } finally {
             treeUtil.clearMaps();
             mapStorage.clearListsAndMaps();
         }
     }
 
-    private String migrateDiagram(String baseIp, Batch batch, String login, String password, String protocol, String parentFolderUri, String useCrossBranchLinks) {
+    /** Restricts the inputs of a Decision already on Viya to a batch input table's columns. */
+    public String applyBatchInputs(String baseIp, String login, String password, String protocol, String decisionName,
+            String batchInputTable, String casServer) {
+        try {
+            BatchInputService.CasTable table = BatchInputService.CasTable.parse(batchInputTable, casServer);
+            OAuthTokenResponse token = getAccessToken(baseIp, login, password, protocol);
+            return batchInputService.applyToExistingDecision(baseIp, normalizeProtocol(protocol), token.getAccessToken(),
+                decisionName, table);
+        } catch (IllegalArgumentException | IllegalStateException | RestClientException e) {
+            log.error("Could not apply batch input table {} to Decision {}", batchInputTable, decisionName, e);
+            return e.getMessage();
+        } finally {
+            mapStorage.clearListsAndMaps();
+        }
+    }
+
+    private String migrateDiagram(String baseIp, Batch batch, String login, String password, String protocol, String parentFolderUri, String useCrossBranchLinks,
+            String batchInputTable, String casServer) {
         OAuthTokenResponse oAuthTokenResponse = getAccessToken(baseIp, login, password, protocol);
         if (oAuthTokenResponse == null) {
             return "Could not get access token for ip = " + baseIp + " try to get access token again!";
         }
+
+        // The batch input table is read before anything is written to Viya, so a bad table name or an unreachable
+        // CAS server stops the migration cleanly. A table that does not exist yet is not an error.
+        BatchInputService.CasTable batchTable = null;
+        Optional<List<String>> batchColumns = Optional.empty();
+        if (batchInputTable != null && !batchInputTable.isBlank()) {
+            try {
+                batchTable = BatchInputService.CasTable.parse(batchInputTable, casServer);
+                batchColumns = batchInputService.columns(baseIp, normalizeProtocol(protocol),
+                    oAuthTokenResponse.getAccessToken(), batchTable);
+            } catch (IllegalArgumentException | IllegalStateException | RestClientException e) {
+                log.error("Could not read batch input table {}", batchInputTable, e);
+                return e.getMessage();
+            }
+        }
+        String batchInputNote = "";
 
         Decision decision = null;
         ResponseEntity<String> response = null;
@@ -186,16 +253,34 @@ public class ApplicationService {
             if (!commonProcessing.findDecision(decisionName)) {
                 GenericTree<Short> tree = treeUtil.createTree(batch.getLogicalUnit());
                 String accessToken = oAuthTokenResponse.getAccessToken();
+                // Resolve the subdiagrams' Decisions first: it only reads from Viya, so a missing one stops the
+                // migration before code files and (still empty) RuleSets are created there
+                subDiagramNodeConverter.getSubdiagrams(batch);
                 // Update columns become SET inputs before anything (SQL, RuleSets, steps, planning) reads the inputs
                 ProcessNodeConverter.normalizeUpdateDataProcesses(batch);
                 processNodeConverter.createCustomNodes(batch);
                 commonProcessing.createRuleSets(batch);
-                subDiagramNodeConverter.getSubdiagrams(batch);
                 decision = converter.createDecision(batch, tree);
+                // An existing RuleSet that differs from this migration's would not match the Decision's mappings
+                commonProcessing.verifyReusedRuleSets();
+                if (batchTable != null) {
+                    if (batchColumns.isPresent()) {
+                        batchInputNote = ". " + batchInputService.applyTo(decision, batchColumns.get())
+                            .summary(batchTable.toString());
+                    } else {
+                        batchInputNote = ". Batch input table " + batchTable + " was not found on CAS server "
+                            + batchTable.server() + " (it must exist and be loaded), so all Start variables remain"
+                            + " inputs; apply the table later with apply-batch-inputs";
+                    }
+                }
 
                 ObjectMapper objectMapper = new ObjectMapper();
                 objectMapper.setDefaultPropertyInclusion(JsonInclude.Include.NON_NULL);
-                decisionJson = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(decision);
+                // RuleSet steps reference their RuleSet's revision, as steps added in ID do (a Scoring test needs it)
+                JsonNode decisionTree = objectMapper.valueToTree(decision);
+                ruleSetVersionService.assignVersions(decisionTree, baseIp, normalizeProtocol(protocol),
+                    oAuthTokenResponse.getAccessToken());
+                decisionJson = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(decisionTree);
 
                 if (writeDecisionJson) {
                     // useful for debugging very large json files too big for console
@@ -208,7 +293,7 @@ public class ApplicationService {
                 response = restTemplate.postForEntity(uri, diagramHTTPEntity, String.class);
 
                 if (response.getStatusCode().value() == 201) {
-                    return decision.getName() + " migrated to ID successfully";
+                    return decision.getName() + " migrated to ID successfully" + batchInputNote;
                 } else {
                     log.error("{} failed to migrate with HTTP response code {}: {}", decision.getName(),
                             response.getStatusCode(), response.getBody());

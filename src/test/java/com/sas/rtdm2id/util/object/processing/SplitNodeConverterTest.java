@@ -175,8 +175,8 @@ class SplitNodeConverterTest {
                 missingFirst ? missingNumber : rangeNumber, missingFirst ? "range" : "missing",
                 missingFirst ? rangeNumber : missingNumber);
             String bound = "Char".equals(type) ? "'%s'" : "%s";
-            assertEquals("ifn(missing(RequestPartnerId), " + missingNumber + ", ifn(RequestPartnerId >= "
-                + String.format(bound, "0") + " and RequestPartnerId <= " + String.format(bound, "10") + ", "
+            assertEquals("ifn(missing(PartnerId), " + missingNumber + ", ifn(PartnerId >= "
+                + String.format(bound, "0") + " and PartnerId <= " + String.format(bound, "10") + ", "
                 + rangeNumber + ", 0))", intervalNumberExpression("missingsplit"));
             return;
         }
@@ -616,8 +616,8 @@ class SplitNodeConverterTest {
 
         // ID range cases only accept >= and <=, so RTDM's exclusive bounds are evaluated by the RuleSet
         assertIntervalNumberBranch(branch, "intervalsplit", "low", "1", "mid", "2", "high", "3");
-        assertEquals("ifn(missing(RequestScore), 0, ifn(RequestScore >= 0 and RequestScore < 10, 1, "
-            + "ifn(RequestScore >= 10 and RequestScore < 20, 2, ifn(RequestScore > 20 and RequestScore <= 30, 3, 0))))",
+        assertEquals("ifn(missing(Score), 0, ifn(Score >= 0 and Score < 10, 1, "
+            + "ifn(Score >= 10 and Score < 20, 2, ifn(Score > 20 and Score <= 30, 3, 0))))",
             intervalNumberExpression("intervalsplit"));
         assertNotNull(branch.getDefaultCase());
     }
@@ -649,7 +649,7 @@ class SplitNodeConverterTest {
             cell("below") + cell("above"));
 
         assertIntervalNumberBranch(branch, "intervalsplit", "below", "1", "above", "2");
-        assertEquals("ifn(missing(RequestScore), 0, ifn(RequestScore < 10, 1, ifn(RequestScore >= 10, 2, 0)))",
+        assertEquals("ifn(missing(Score), 0, ifn(Score < 10, 1, ifn(Score >= 10, 2, 0)))",
             intervalNumberExpression("intervalsplit"));
     }
 
@@ -703,7 +703,7 @@ class SplitNodeConverterTest {
             cell("missing") + cell("below31") + cell("atLeast31"));
 
         assertIntervalNumberBranch(branch, "intervalsplit", "missing", "1", "below31", "2", "atLeast31", "3");
-        assertEquals("ifn(missing(RequestScore), 1, ifn(RequestScore < 31.0, 2, ifn(RequestScore >= 31.0, 3, 0)))",
+        assertEquals("ifn(missing(Score), 1, ifn(Score < 31.0, 2, ifn(Score >= 31.0, 3, 0)))",
             intervalNumberExpression("intervalsplit"));
         assertNotNull(branch.getDefaultCase());
     }
@@ -716,11 +716,11 @@ class SplitNodeConverterTest {
             cell("missing") + cell("allValues"));
 
         assertIntervalNumberBranch(branch, "intervalsplit", "missing", "1", "allValues", "2");
-        assertEquals("ifn(missing(RequestScore), 1, ifn(1, 2, 0))", intervalNumberExpression("intervalsplit"));
-        assertTrue(writtenRuleSet.getSignature().stream().anyMatch(term -> "RequestScore".equals(term.getName())
+        assertEquals("ifn(missing(Score), 1, ifn(1, 2, 0))", intervalNumberExpression("intervalsplit"));
+        assertTrue(writtenRuleSet.getSignature().stream().anyMatch(term -> "Score".equals(term.getName())
             && "decimal".equals(term.getDataType()) && "input".equals(term.getDirection())));
-        assertTrue(lastSteps.get(0).getMappings().stream().anyMatch(mapping -> "RequestScore".equals(mapping.getStepTermName())
-            && "RequestScore".equals(mapping.getTargetDecisionTermName())
+        assertTrue(lastSteps.get(0).getMappings().stream().anyMatch(mapping -> "Score".equals(mapping.getStepTermName())
+            && "Score".equals(mapping.getTargetDecisionTermName())
             && mapping.getDirection() == Mapping.DirectionEnum.INPUT));
     }
 
@@ -768,11 +768,11 @@ class SplitNodeConverterTest {
 
     @Test
     void namesRequestSplitVariableAsTheStartNodeDeclaresIt() throws Exception {
-        // events.Score is declared by the Start node as RequestScore; the split must test that term regardless of
+        // events.Score is declared by the Start node as Score; the split must test that term regardless of
         // whether another node happened to resolve the same variable earlier
         Step branch = intervalSplit("Numeric", interval("0", "true", "10", "true"), cell("low"));
 
-        assertEquals("RequestScore",
+        assertEquals("Score",
             branch.getBranchCases().get(0).getCompoundCondition().getLhsSimpleCondition().getLhsTerm().getName());
     }
 
@@ -790,8 +790,8 @@ class SplitNodeConverterTest {
         assertIntervalNumberBranch(branch, "intervalsplit", "between", "1", "fixed", "2");
         String expression = intervalNumberExpression("intervalsplit");
         Matcher matcher = Pattern.compile(
-            "ifn\\(missing\\(RequestScore\\), 0, ifn\\(RequestScore >= (\\w*pubDouble\\w*) and RequestScore < (\\w*pubInt64\\w*), 1, "
-            + "ifn\\(RequestScore >= 2\\.0 and RequestScore <= 3\\.0, 2, 0\\)\\)\\)").matcher(expression);
+            "ifn\\(missing\\(Score\\), 0, ifn\\(Score >= (\\w*pubDouble\\w*) and Score < (\\w*pubInt64\\w*), 1, "
+            + "ifn\\(Score >= 2\\.0 and Score <= 3\\.0, 2, 0\\)\\)\\)").matcher(expression);
         assertTrue(matcher.matches(), expression);
         for (String term : new String[] {matcher.group(1), matcher.group(2)}) {
             assertTrue(writtenRuleSet.getSignature().stream().anyMatch(signature -> term.equals(signature.getName())

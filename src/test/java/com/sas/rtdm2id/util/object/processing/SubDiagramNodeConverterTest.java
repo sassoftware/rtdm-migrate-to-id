@@ -15,6 +15,7 @@ import com.sas.rtdm2id.model.rtdm.ProcessNodeDataDO;
 import com.sas.rtdm2id.model.rtdm.extension.SubDiagramNodeDataDO;
 import com.sas.rtdm2id.model.rtdm.extension.SubdiagramEvent;
 import com.sas.rtdm2id.util.tree.impl.TreeUtil;
+import jakarta.xml.bind.JAXBContext;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.http.HttpEntity;
@@ -22,12 +23,14 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.RestTemplate;
 
+import java.io.StringReader;
 import java.net.URI;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -144,12 +147,46 @@ class SubDiagramNodeConverterTest {
 
         Step subDecision = kept.get(kept.size() - 1);
         assertTrue(decision.getSignature().stream().anyMatch(term -> "WitnessAddress".equals(term.getName())));
-        // Step terms are the child's inputs, which it declares as Request<name> (its Start request variables)
-        assertTrue(subDecision.getMappings().stream().anyMatch(mapping -> "RequestWitnessAddress".equals(mapping.getStepTermName())
+        // Step terms are the child's inputs, which it declares under their own names (its Start request variables)
+        assertTrue(subDecision.getMappings().stream().anyMatch(mapping -> "WitnessAddress".equals(mapping.getStepTermName())
             && "WitnessAddress".equals(mapping.getTargetDecisionTermName())
             && Mapping.DirectionEnum.INPUT.equals(mapping.getDirection())), subDecision.getMappings().toString());
-        assertTrue(subDecision.getMappings().stream().anyMatch(mapping -> "RequestAmount".equals(mapping.getStepTermName())
+        assertTrue(subDecision.getMappings().stream().anyMatch(mapping -> "Amount".equals(mapping.getStepTermName())
             && Mapping.DirectionEnum.INPUT.equals(mapping.getDirection())), subDecision.getMappings().toString());
+    }
+
+    @Test
+    void passesAnUnsetInputAsMissingWhenTheParentHasARequestVariableOfTheSameName() throws Exception {
+        // Request variables have no source prefix, so the unset child input WitnessAddress would otherwise read the
+        // parent's request variable WitnessAddress (and make it in/out) instead of passing missing
+        MapStorage storage = new MapStorage();
+        CommonProcessing processing = new CommonProcessing(mock(RestTemplate.class), storage, new TreeUtil());
+        processing.registerNodeOutputs((Batch) JAXBContext.newInstance(Batch.class).createUnmarshaller().unmarshal(
+            new StringReader("""
+                <Batch><LogicalUnit><StartNodeDataDO><NodeId>start</NodeId><Event><RequestVars><IBVariableDO>
+                  <Name>WitnessAddress</Name><TypeDescription>string</TypeDescription>
+                </IBVariableDO></RequestVars></Event></StartNodeDataDO></LogicalUnit></Batch>
+                """)));
+        SubDiagramNodeConverter converter = new SubDiagramNodeConverter(processing, mock(RestTemplate.class), storage);
+        SubDiagramNodeDataDO node = subdiagram("sub", "c1", true);
+        ProcessNodeDataDO.Process.InputVariableList.IBVariableDO unset = new ProcessNodeDataDO.Process.InputVariableList.IBVariableDO();
+        unset.setName("WitnessAddress");
+        unset.setTypeDescription("string");
+        node.getSubdiagramEvent().getRequestVars().getIbVariableDOs().add(unset);
+        inputValuesStep(storage, "child_input_values", true);
+        Decision decision = new Decision();
+
+        converter.createSubDiagram(node, decision);
+        List<Step> kept = converter.addCustomObjectStep(node, decision, (short) 5, "child");
+
+        Step subDecision = kept.get(kept.size() - 1);
+        String unsetTerm = "WitnessAddress_1";
+        assertTrue(subDecision.getMappings().stream().anyMatch(mapping -> "WitnessAddress".equals(mapping.getStepTermName())
+            && unsetTerm.equals(mapping.getTargetDecisionTermName())
+            && Mapping.DirectionEnum.INPUT.equals(mapping.getDirection())), subDecision.getMappings().toString());
+        assertTrue(decision.getSignature().stream().anyMatch(term -> unsetTerm.equals(term.getName())));
+        assertFalse(decision.getSignature().stream().anyMatch(term -> "WitnessAddress".equalsIgnoreCase(term.getName())),
+            decision.getSignature().toString());
     }
 
     @Test
