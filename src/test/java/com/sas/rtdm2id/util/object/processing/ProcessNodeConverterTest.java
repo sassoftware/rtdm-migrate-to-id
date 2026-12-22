@@ -1,6 +1,8 @@
 package com.sas.rtdm2id.util.object.processing;
 
 import com.sas.rtdm2id.dao.MapStorage;
+import com.sas.rtdm2id.model.id.decision.CodeFile;
+import com.sas.rtdm2id.model.id.decision.CodeFileCollection;
 import com.sas.rtdm2id.model.id.decision.Decision;
 import com.sas.rtdm2id.model.id.decision.Mapping;
 import com.sas.rtdm2id.model.id.decision.RuleSetStep;
@@ -20,11 +22,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.RestTemplate;
 
 import java.io.StringReader;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -37,10 +42,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class ProcessNodeConverterTest {
 
@@ -102,6 +110,101 @@ class ProcessNodeConverterTest {
         // CAS DS2 rejects a // comment before the package in a Scoring test
         assertEquals("/* Model from RTDM: Risk_Model */", ProcessNodeConverter.modelHeader("Risk_Model"));
         assertEquals("/* Model from RTDM: a * / b / * c */", ProcessNodeConverter.modelHeader("a */ b /* c"));
+    }
+
+    @Test
+    void findsLineCommentsBeforeThePackageStatementOnly() {
+        assertTrue(ProcessNodeConverter.hasLineCommentBeforePackage("// Model from RTDM: M\r\nds2_options sas;\r\npackage p;"));
+        assertTrue(ProcessNodeConverter.hasLineCommentBeforePackage("  // note"));
+        assertFalse(ProcessNodeConverter.hasLineCommentBeforePackage("/* Model from RTDM: M */\npackage p;\n// later\n"));
+        assertFalse(ProcessNodeConverter.hasLineCommentBeforePackage("/* see http://host/x */\nPACKAGE p;"));
+    }
+
+    private static final String MODEL_PROCESS_XML = """
+        <Batch><LogicalUnit><ProcessNodeDataDO objid="7"><NodeId>score</NodeId><NodeName>Score</NodeName><Process>
+          <Id>model-1</Id><Name>Risk_Model</Name><ProcessType>1</ProcessType><ProcessTypeDescription>model</ProcessTypeDescription>
+        </Process></ProcessNodeDataDO></LogicalUnit></Batch>
+        """;
+
+    /** Migrates the model process above with an existing code file for it on Viya holding {@code existingCode}. */
+    private static ProcessNodeConverter reuseModelCodeFile(String existingCode) throws Exception {
+        Batch batch = (Batch) JAXBContext.newInstance(Batch.class).createUnmarshaller().unmarshal(new StringReader(MODEL_PROCESS_XML));
+        MapStorage storage = new MapStorage();
+        storage.setBaseIp("viya");
+        storage.setProtocol("https");
+        RestTemplate rest = mock(RestTemplate.class);
+        CodeFile codeFile = new CodeFile();
+        codeFile.setId("cf-1");
+        codeFile.setName("Risk_Model");
+        codeFile.setType(CodeFile.TypeEnum.DECISIONDS2CODEFILE);
+        CodeFileCollection found = new CodeFileCollection();
+        found.setCount(1L);
+        found.setItems(List.of(codeFile));
+        when(rest.exchange(any(URI.class), eq(HttpMethod.GET), any(), eq(CodeFileCollection.class)))
+            .thenReturn(ResponseEntity.ok(found));
+        CodeFileSignature existing = new CodeFileSignature();
+        existing.setId("cf-1");
+        existing.setFileUri("/files/files/f-1");
+        when(rest.exchange(any(URI.class), eq(HttpMethod.GET), any(), eq(CodeFileSignature.class)))
+            .thenReturn(ResponseEntity.ok(existing));
+        when(rest.exchange(eq(new URI("https://viya/files/files/f-1/content")), eq(HttpMethod.GET), any(), eq(String.class)))
+            .thenReturn(ResponseEntity.ok(existingCode));
+        ProcessNodeConverter converter = new ProcessNodeConverter(rest,
+            new CommonProcessing(rest, storage, new TreeUtil()), storage);
+
+        converter.createCustomNodes(batch);
+
+        assertEquals("/decisions/codeFiles/cf-1", storage.getCustomObjectStepHashMap().get((short) 7).getUri());
+        verify(rest, never()).postForEntity(any(URI.class), any(), any());
+        return converter;
+    }
+
+    @Test
+    void stopsWhenAReusedCodeFileHasALineCommentBeforeItsPackage() throws Exception {
+        // Customer case: model code files created before 0.16.0 start with "// Model from RTDM", which a Scoring test
+        // rejects; they were reused by name and the migrated Decision failed its Scoring test
+        String code = "ds2_options sas tkgmac;\npackage \"${PACKAGE_NAME}\" /inline;\n method execute(double x);\n end;\nendpackage;";
+
+        reuseModelCodeFile("/* Model from RTDM: Risk_Model */\n" + code).verifyReusedCodeFiles();
+
+        ProcessNodeConverter converter = reuseModelCodeFile("// Model from RTDM: Risk_Model\n" + code);
+        IllegalStateException stop = assertThrows(IllegalStateException.class, converter::verifyReusedCodeFiles);
+        assertTrue(stop.getMessage().contains("Risk_Model (// comment line before the package statement"), stop.getMessage());
+    }
+
+    @Test
+    void stopsWhenAReusedCodeFileDeclaresALoggerWithoutThePackageKeyword() throws Exception {
+        // Earlier versions converted "declare package tap_logger logger();" to "declare logger logger();", which CAS
+        // DS2 rejects in a Scoring test ("Parse encountered identifier when expecting one of: type SET")
+        String code = "package \"${PACKAGE_NAME}\" /inline;\n  declare %s logger();\n"
+            + " method execute(double x);\n  logger.log('t', 'x');\n end;\nendpackage;";
+
+        reuseModelCodeFile(String.format(code, "package logger")).verifyReusedCodeFiles();
+
+        ProcessNodeConverter converter = reuseModelCodeFile(String.format(code, "logger"));
+        IllegalStateException stop = assertThrows(IllegalStateException.class, converter::verifyReusedCodeFiles);
+        assertTrue(stop.getMessage().contains("Risk_Model ('declare logger logger' without the package keyword;"
+            + " declare it as 'package logger logger'"), stop.getMessage());
+    }
+
+    @Test
+    void convertsTapLoggerToTheDs2LoggerPackage() {
+        String ds2 = "package p;\n  declare package tap_logger log1();\n  dcl package tap_hash h();\n"
+            + " method execute(varchar(32) t);\n"
+            + "  log1.trace('Reading ' || t || '.');\n  LOG1 . Debug ( 'n=' || put(1, 8.));\n"
+            + "  log1.warn('no rows');\n  log1.error();\n  catalog1.trace('other');\n  x.log1.info('field');\n"
+            + " end;\nendpackage;";
+
+        String converted = ProcessNodeConverter.convertDs2PackageToIdFormat(ds2, "process");
+
+        assertTrue(converted.contains("declare package logger log1();"), converted);
+        assertTrue(converted.contains("dcl package hash h();"), converted);
+        assertTrue(converted.contains("log1.log('t', 'Reading ' || t || '.');"), converted);
+        assertTrue(converted.contains("LOG1 . log ( 'd', 'n=' || put(1, 8.));"), converted);
+        assertTrue(converted.contains("log1.log('w', 'no rows');"), converted);
+        assertTrue(converted.contains("log1.log('e', '');"), converted);
+        assertTrue(converted.contains("catalog1.trace('other');"), "only the declared logger is converted: " + converted);
+        assertTrue(converted.contains("x.log1.info('field');"), "a field named like the logger is unchanged: " + converted);
     }
 
     /** Comment stripping as ID's DS2 parser does it (MAS StrippedDS2PreLexer): "/*" inside a comment nests. */

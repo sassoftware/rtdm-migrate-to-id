@@ -156,6 +156,37 @@ class SubDiagramNodeConverterTest {
     }
 
     @Test
+    void mapsTheChildsInterfaceByItsExternalNames() {
+        // The child declares its Start variables under their physical names (ExtractNormalizer); the parent's copy of
+        // the child's interface carries both names, and later parent nodes still refer to outputs by display name
+        MapStorage storage = new MapStorage();
+        CommonProcessing processing = new CommonProcessing(mock(RestTemplate.class), storage, new TreeUtil());
+        SubDiagramNodeConverter converter = new SubDiagramNodeConverter(processing, mock(RestTemplate.class), storage);
+        SubDiagramNodeDataDO node = subdiagram("sub", "c1", true);
+        ProcessNodeDataDO.Process.InputVariableList.IBVariableDO input = node.getSubdiagramEvent().getRequestVars().getIbVariableDOs().get(0);
+        input.setName("Loan Amount");
+        input.setPhysicalName("LOAN_AMT");
+        ProcessNodeDataDO.Process.OutputVariableList.IBVariableDO output = new ProcessNodeDataDO.Process.OutputVariableList.IBVariableDO();
+        output.setName("Final Score");
+        output.setPhysicalName("FINAL_SCORE");
+        output.setTypeDescription("double");
+        node.getSubdiagramEvent().getReplyVars().getIbVariableDOs().add(output);
+        inputValuesStep(storage, "child_input_values", true);
+        Decision decision = new Decision();
+
+        converter.createSubDiagram(node, decision);
+        List<Step> kept = converter.addCustomObjectStep(node, decision, (short) 5, "child");
+
+        Step subDecision = kept.get(kept.size() - 1);
+        assertTrue(subDecision.getMappings().stream().anyMatch(mapping -> "LOAN_AMT".equals(mapping.getStepTermName())
+            && Mapping.DirectionEnum.INPUT.equals(mapping.getDirection())), subDecision.getMappings().toString());
+        assertTrue(subDecision.getMappings().stream().anyMatch(mapping -> "FINAL_SCORE".equals(mapping.getStepTermName())
+            && Mapping.DirectionEnum.OUTPUT.equals(mapping.getDirection())), subDecision.getMappings().toString());
+        assertEquals("FINAL_SCORE", SubDiagramNodeConverter.childTermSource("Final Score", "FINAL_SCORE"));
+        assertEquals("Final Score", SubDiagramNodeConverter.childTermSource("Final Score", " "));
+    }
+
+    @Test
     void passesAnUnsetInputAsMissingWhenTheParentHasARequestVariableOfTheSameName() throws Exception {
         // Request variables have no source prefix, so the unset child input WitnessAddress would otherwise read the
         // parent's request variable WitnessAddress (and make it in/out) instead of passing missing

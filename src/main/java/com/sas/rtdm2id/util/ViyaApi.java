@@ -99,7 +99,9 @@ public class ViyaApi {
 
     public static HttpEntity<String> createFilesFilesHTTPEntity(String ds2code, String accessToken) {
         HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.TEXT_PLAIN);
+        // Without a charset RestTemplate writes the code as ISO-8859-1 (other characters become '?'), while the Files
+        // service stores the bytes as sent and serves them as UTF-8, so accented text in the code came out corrupted
+        headers.setContentType(new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8));
         headers.set(HttpHeaders.AUTHORIZATION, BEARER_START + accessToken);
         return new HttpEntity<>(ds2code, headers);
     }

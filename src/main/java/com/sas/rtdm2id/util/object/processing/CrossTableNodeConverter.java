@@ -64,6 +64,16 @@ public class CrossTableNodeConverter {
         String nodeId = source == null ? null : source.getNodeId();
 
         step.setCustomObject(mapStorage.getCustomObjectStepHashMap().get(objId));
+        // A row or column variable that is a calculated item is computed before the table, as before any other node
+        // that reads one (a tiering table read a calculated item nothing computed, EDMDCMX-21754). The
+        // tree maps the item's term under its own name, so no mapping is added to it here.
+        if (source != null) {
+            Stream.of(source.getRowCriteria() == null ? null : source.getRowCriteria().getVarRefDO(),
+                    source.getColumnCriteria() == null ? null : source.getColumnCriteria().getVarRefDO())
+                .filter(Objects::nonNull)
+                .forEach(input -> commonProcessing.checkForCalcVariable(input.getVarInfoId(), input.getType(),
+                    stepList, null, input.getVarName(), nodeId));
+        }
         addSegmentationTreeMappings(decision, objId, step, source);
         List<SegmentationTree.SignatureTerm> signature = mapStorage.getSegmentationTreeSignatureMap().get(objId);
         if (signature.stream().anyMatch(term -> term.getDerivationExpression() != null)) {

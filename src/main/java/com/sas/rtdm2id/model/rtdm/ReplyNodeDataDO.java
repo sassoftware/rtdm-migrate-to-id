@@ -902,6 +902,7 @@ public class ReplyNodeDataDO implements Serializable {
                     "hidden",
                     "hideVariable",
                     "id",
+                    "identifier",
                     "level",
                     "loadedFromOldDavLocation",
                     "loading",
@@ -963,6 +964,9 @@ public class ReplyNodeDataDO implements Serializable {
                 protected String hideVariable;
                 @XmlElement(name = "Id", required = true)
                 protected String id;
+                // The identifier whose value RTDM returns when the variable has no value
+                @XmlElement(name = "Identifier")
+                protected ProcessNodeDataDO.Process.InputVariableList.IBVariableDO.Identifier identifier;
                 @XmlElement(name = "Level", required = true)
                 protected String level;
                 @XmlElement(name = "LoadedFromOldDavLocation", required = true)

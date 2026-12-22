@@ -186,10 +186,12 @@ public class SubDiagramNodeConverter {
         }
 
         // Map the sub-decision's reply variables back to the Decision on the step that is actually kept, under the name
-        // later nodes read them by: the linked identifier, or the RTDM output id "<NodeName>.<var>"
+        // later nodes read them by: the linked identifier, or the RTDM output id "<NodeName>.<var>". The child declares
+        // them under their external names (see childTermSource).
         for (ProcessNodeDataDO.Process.OutputVariableList.IBVariableDO ibVariableDO : replyVars(subDiagramNodeDataDO)) {
             commonProcessing.addProducedOutput(CommonProcessing.nodeOutputId(subDiagramNodeDataDO.getNodeName(), null, ibVariableDO.getName()),
-                    ibVariableDO.getName(), ibVariableDO.getTypeDescription(), step, decision);
+                    childTermSource(ibVariableDO.getName(), ibVariableDO.getPhysicalName()), ibVariableDO.getTypeDescription(),
+                    step, decision);
         }
 
         step.setCustomObject(mapStorage.getCustomObjectStepHashMap().get(objId));
@@ -325,7 +327,7 @@ public class SubDiagramNodeConverter {
             }
             Set<String> localNames = new HashSet<>(List.of(commonProcessing.sanitizeAndReduceVariableName(name),
                 commonProcessing.sanitizeVariableName(name)));
-            String childTerm = commonProcessing.requestTermName(name);
+            String childTerm = commonProcessing.requestTermName(childTermSource(name, requestVar.getPhysicalName()));
             for (Mapping mapping : step.getMappings()) {
                 if (Mapping.DirectionEnum.INPUT.equals(mapping.getDirection())
                         && localNames.contains(mapping.getStepTermName())) {
@@ -333,6 +335,15 @@ public class SubDiagramNodeConverter {
                 }
             }
         }
+    }
+
+    /**
+     * The name the child Decision declares one of its request/reply variables under: the external (physical) name,
+     * which the child's own migration gives its Start variables (ExtractNormalizer), else the display name. The parent's
+     * copy of the child's interface carries the same physical names as the child's Start node.
+     */
+    static String childTermSource(String name, String physicalName) {
+        return physicalName != null && !physicalName.isBlank() ? physicalName : name;
     }
 
     private static List<ProcessNodeDataDO.Process.InputVariableList.IBVariableDO> requestVars(SubDiagramNodeDataDO subDiagramNodeDataDO) {

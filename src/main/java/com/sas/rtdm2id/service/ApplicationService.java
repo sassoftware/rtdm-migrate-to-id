@@ -18,6 +18,7 @@ import com.sas.rtdm2id.util.Converter;
 import com.sas.rtdm2id.util.MarshallerWrapper;
 import com.sas.rtdm2id.util.ViyaApi;
 import com.sas.rtdm2id.util.object.processing.CommonProcessing;
+import com.sas.rtdm2id.util.object.processing.ExtractNormalizer;
 import com.sas.rtdm2id.util.object.processing.ProcessNodeConverter;
 import com.sas.rtdm2id.util.object.processing.SubDiagramNodeConverter;
 import com.sas.rtdm2id.util.tree.impl.GenericTree;
@@ -256,9 +257,13 @@ public class ApplicationService {
                 // Resolve the subdiagrams' Decisions first: it only reads from Viya, so a missing one stops the
                 // migration before code files and (still empty) RuleSets are created there
                 subDiagramNodeConverter.getSubdiagrams(batch);
-                // Update columns become SET inputs before anything (SQL, RuleSets, steps, planning) reads the inputs
+                // Identifier-linked inputs and external request/reply names are made explicit, and update columns
+                // become SET inputs, before anything (SQL, RuleSets, steps, planning) reads the variables
+                ExtractNormalizer.normalize(batch);
                 ProcessNodeConverter.normalizeUpdateDataProcesses(batch);
                 processNodeConverter.createCustomNodes(batch);
+                // A reused code file with other code (e.g. from an older tool version) stops it before RuleSets exist
+                processNodeConverter.verifyReusedCodeFiles();
                 commonProcessing.createRuleSets(batch);
                 decision = converter.createDecision(batch, tree);
                 // An existing RuleSet that differs from this migration's would not match the Decision's mappings

@@ -6,6 +6,8 @@ import com.sas.rtdm2id.dao.MapStorage;
 import com.sas.rtdm2id.model.id.decision.BranchCase;
 import com.sas.rtdm2id.model.id.decision.Decision;
 import com.sas.rtdm2id.model.id.decision.Mapping;
+import com.sas.rtdm2id.model.id.decision.RuleSetStep;
+import com.sas.rtdm2id.model.id.decision.SignatureTerm;
 import com.sas.rtdm2id.model.id.decision.Step;
 import com.sas.rtdm2id.model.rtdm.Batch;
 import com.sas.rtdm2id.model.rtdm.CampaignDO;
@@ -17,6 +19,7 @@ import com.sas.rtdm2id.model.rtdm.SplitNodeDataDO;
 import com.sas.rtdm2id.model.rtdm.StartNodeDataDO;
 import com.sas.rtdm2id.util.model.RTDM2IDConstants;
 import com.sas.rtdm2id.util.object.processing.AssignmentNodeConverter;
+import com.sas.rtdm2id.util.object.processing.CellNodeConverter;
 import com.sas.rtdm2id.util.object.processing.CommonProcessing;
 import com.sas.rtdm2id.util.object.processing.ConfirmContactNodeConverter;
 import com.sas.rtdm2id.util.object.processing.CrossTableNodeConverter;
@@ -43,10 +46,12 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -168,6 +173,117 @@ class ConverterGraphCharacterizationTest {
     }
 
     @org.junit.jupiter.api.Test
+    void startNodeDecidesWhatTheDecisionReturns() {
+        // p1 overwrites request variable v_p1 (its step writes v_p1). As in RTDM only the reply variables are returned:
+        // v_p1 stays an input, v_r1 (a reply variable) is the output and v_both (request and reply) is inOut.
+        Batch batch = new Graph().start("p1").process("p1", "r1").reply("r1").build();
+        StartNodeDataDO.Event event = new StartNodeDataDO.Event();
+        event.setRequestVars(new StartNodeDataDO.Event.RequestVars());
+        event.setReplyVars(new StartNodeDataDO.Event.ReplyVars());
+        for (String name : List.of("v_p1", "v_both")) {
+            StartNodeDataDO.Event.RequestVars.IBVariableDO request = new StartNodeDataDO.Event.RequestVars.IBVariableDO();
+            request.setName(name);
+            request.setTypeDescription("string");
+            event.getRequestVars().getIbVariableDOs().add(request);
+        }
+        for (String name : List.of("v_r1", "v_both")) {
+            StartNodeDataDO.Event.ReplyVars.IBVariableDO reply = new StartNodeDataDO.Event.ReplyVars.IBVariableDO();
+            reply.setName(name);
+            reply.setTypeDescription("string");
+            event.getReplyVars().getIbVariableDOs().add(reply);
+        }
+        batch.getLogicalUnit().getStartNodeDataDO().setEvent(event);
+
+        Decision decision = convert(batch, true);
+
+        Map<String, SignatureTerm.DirectionEnum> directions = new HashMap<>();
+        decision.getSignature().forEach(term -> directions.put(term.getName(), term.getDirection()));
+        assertEquals(SignatureTerm.DirectionEnum.INPUT, directions.get("v_p1"), directions.toString());
+        assertEquals(SignatureTerm.DirectionEnum.OUTPUT, directions.get("v_r1"), directions.toString());
+        assertEquals(SignatureTerm.DirectionEnum.INOUT, directions.get("v_both"), directions.toString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void cellReadByALaterNodeStartsItsBranchWithItsValues(boolean useCrossBranchLinks) {
+        // r1 reads cell.name and is reached through cells a (via pa) and b; r2 after cell c reads nothing
+        Graph graph = new Graph().start("s1").split("s1", "c", "a", "b", "c")
+                .cell("a", "pa").cell("b", "r1").cell("c", "r2").process("pa", "r1").reply("r1").reply("r2");
+        Batch batch = graph.build();
+        readsCellName(batch.getLogicalUnit().getReplyNodeDataDOs().get(0));
+
+        Decision decision = convert(batch, useCrossBranchLinks, ConverterGraphCharacterizationTest::prepareCellRuleSets);
+
+        Step split = decision.getFlow().getFlow().get(0);
+        Map<String, List<Step>> branches = new HashMap<>();
+        split.getBranchCases().forEach(branchCase -> branches.put(branchCase.getLabel(), branchCase.getOnTrue().getSteps()));
+        assertEquals(List.of("Nodea_a_cell_values", "pa", "r1"), names(branches.get("Node a")));
+        assertEquals("Nodeb_b_cell_values", branches.get("Node b").get(0).getName());
+        assertEquals(List.of("r2"), names(split.getDefaultCase().getSteps()));
+        Mapping cellName = branches.get("Node a").get(0).getMappings().get(0);
+        assertEquals("CellName", cellName.getTargetDecisionTermName());
+        assertEquals(Mapping.DirectionEnum.OUTPUT, cellName.getDirection());
+        assertTrue(decision.getSignature().stream().anyMatch(term -> "CellName".equals(term.getName())
+                && SignatureTerm.DirectionEnum.NONE.equals(term.getDirection())), decision.getSignature().toString());
+    }
+
+    @org.junit.jupiter.api.Test
+    void cellBeforeTheFirstBranchAddsItsValuesToTheFlow() {
+        Batch batch = new Graph().start("c1").cell("c1", "r1").reply("r1").build();
+        readsCellName(batch.getLogicalUnit().getReplyNodeDataDOs().get(0));
+
+        Decision decision = convert(batch, true, ConverterGraphCharacterizationTest::prepareCellRuleSets);
+
+        assertEquals(List.of("Nodec1_c1_cell_values", "r1"), names(decision.getFlow().getFlow()));
+    }
+
+    @org.junit.jupiter.api.Test
+    void onlyTheLastCellBeforeAReaderAssignsItsValues() {
+        // RTDM's cell values are those of the cell a record last passed through: t, not c0
+        Batch batch = new Graph().start("c0").cell("c0", "f1").filter("f1", null, "t").cell("t", "r1").reply("r1").build();
+        readsCellName(batch.getLogicalUnit().getReplyNodeDataDOs().get(0));
+        TreeUtil treeUtil = new TreeUtil();
+        treeUtil.createTree(batch.getLogicalUnit());
+
+        assertEquals(Map.of("t", Set.of(CellNodeConverter.CellValue.NAME)), CellNodeConverter.cellValuesRead(treeUtil));
+    }
+
+    private static void readsCellName(ReplyNodeDataDO reply) {
+        ReplyNodeDataDO.EventReply.ReplyVars.IBVariableDO.Value.ValueTypeVarInfoDO reference =
+                new ReplyNodeDataDO.EventReply.ReplyVars.IBVariableDO.Value.ValueTypeVarInfoDO();
+        reference.setVarInfoId("cell.name");
+        ReplyNodeDataDO.EventReply.ReplyVars.IBVariableDO.Value value = new ReplyNodeDataDO.EventReply.ReplyVars.IBVariableDO.Value();
+        value.setValueTypeVarInfoDO(reference);
+        ReplyNodeDataDO.EventReply.ReplyVars.IBVariableDO variable = new ReplyNodeDataDO.EventReply.ReplyVars.IBVariableDO();
+        variable.setValue(value);
+        ReplyNodeDataDO.EventReply eventReply = new ReplyNodeDataDO.EventReply();
+        eventReply.setReplyVars(new ReplyNodeDataDO.EventReply.ReplyVars());
+        eventReply.getReplyVars().getIbVariableDOs().add(variable);
+        reply.setEventReply(eventReply);
+    }
+
+    /** What createRuleSets registers for the cells, already written so that nothing is sent to Viya. */
+    private static void prepareCellRuleSets(MapStorage mapStorage, CommonProcessing processing, TreeUtil treeUtil) {
+        for (String cellId : CellNodeConverter.cellValuesRead(treeUtil).keySet()) {
+            CellNodeDataDO cell = (CellNodeDataDO) treeUtil.getNodeIdObjectHashMap().get(cellId).getObject();
+            String name = processing.makeCellNodeRuleSetName(cell);
+            RuleSetStep ruleSet = new RuleSetStep();
+            ruleSet.setName(name);
+            Step step = new Step().id(name).type(Step.TypeEnum.RULESET);
+            step.setName(name);
+            step.setRuleSet(ruleSet);
+            step.setMappings(new ArrayList<>());
+            mapStorage.getRuleSetStepMap().put(name, step);
+            mapStorage.getRuleSetIsUpdated().put(name, true);
+            mapStorage.getRuleSetIsActionUpdated().put(name, true);
+        }
+    }
+
+    private static List<String> names(List<Step> steps) {
+        return steps.stream().map(Step::getName).toList();
+    }
+
+    @org.junit.jupiter.api.Test
     void convertsDiagramWhoseStartHasNoOutputs() {
         Batch batch = new Graph().start().build();
 
@@ -189,6 +305,15 @@ class ConverterGraphCharacterizationTest {
     }
 
     private Decision convert(Batch batch, boolean useCrossBranchLinks) {
+        return convert(batch, useCrossBranchLinks, (mapStorage, processing, treeUtil) -> { });
+    }
+
+    /** Hook run once the tree is built, before the Decision is created. */
+    interface Preparation {
+        void prepare(MapStorage mapStorage, CommonProcessing processing, TreeUtil treeUtil);
+    }
+
+    private Decision convert(Batch batch, boolean useCrossBranchLinks, Preparation preparation) {
         MapStorage mapStorage = new MapStorage();
         mapStorage.setUseCrossBranchLinks(useCrossBranchLinks);
         TreeUtil treeUtil = new TreeUtil();
@@ -247,6 +372,7 @@ class ConverterGraphCharacterizationTest {
                 mock(StagedTreatmentConverter.class), treeUtil, mapStorage);
 
         GenericTree<Short> tree = treeUtil.createTree(batch.getLogicalUnit());
+        preparation.prepare(mapStorage, processing, treeUtil);
         return converter.createDecision(batch, tree);
     }
 

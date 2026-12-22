@@ -75,9 +75,17 @@ public class CommonProcessing {
     private final Map<String, String> sourceDataTypes = new HashMap<>();
     /** Lower-cased Decision terms of the Start node's request variables (see registerNodeOutputs). */
     private final Set<String> requestTermNames = new HashSet<>();
+    /** Lower-case Decision terms of the Reply nodes' reply variables. Per migration. */
+    private final Set<String> replyTermNames = new HashSet<>();
     /** See nodePrivateTerm: (node, lower-case name) -> term, and the terms handed out (lower case). Per migration. */
     private final Map<String, String> nodePrivateTerms = new HashMap<>();
     private final Set<String> usedNodePrivateTerms = new HashSet<>();
+    /** Decision terms of the globals calculated expressions read (see registerExpressionGlobals). Per migration. */
+    private final Set<String> expressionGlobalTerms = new LinkedHashSet<>();
+    /** Terms (and types) of identifiers calculated expressions read but no node writes. Per migration. */
+    private final Map<String, String> expressionIdentifierTypes = new LinkedHashMap<>();
+    /** Global variables this migration created on the target, rather than found there. Per migration. */
+    private final Set<String> createdGlobalVariables = new HashSet<>();
 
     @Value("${rtdm2id.consolidate-calculated-rulesets:true}")
     private boolean consolidateCalculatedRuleSets = true;
@@ -100,6 +108,9 @@ public class CommonProcessing {
         List<CalculatedItemDO> calculatedItemDOs = batch.getLogicalUnit().getFlowDO().getCalculatedDataItemList().getCalculatedItemDOs();
         calculatedItemsByName.clear();
         sourceDataTypes.clear();
+        expressionGlobalTerms.clear();
+        expressionIdentifierTypes.clear();
+        createdGlobalVariables.clear();
         Map<String, String> requestDataTypes = sourceDataTypes;
         StartNodeDataDO start = batch.getLogicalUnit().getStartNodeDataDO();
         if (start != null) {
@@ -139,6 +150,7 @@ public class CommonProcessing {
                     addGlobalReferenceType(mapper.ibVariableDoGet(variable), requestDataTypes);
                 }
             }
+            registerExpressionGlobals(calculatedItemDOs, requestDataTypes);
             for (CalculatedItemDO calculatedItemDO : calculatedItemDOs) {
                 if (calculatedItemDO.getName() != null) {
                     calculatedItemsByName.putIfAbsent(calculatedItemDO.getName(), calculatedItemDO);
@@ -202,6 +214,14 @@ public class CommonProcessing {
         if (!assignmentNodeDataDOs.isEmpty()){
             for (AssignmentNodeDataDO assignmentNodeDataDO : assignmentNodeDataDOs) {
                 findOrAddRuleSet(makeAssignmentNodeRuleSetName(assignmentNodeDataDO),"");
+            }
+        }
+
+        // Only cells followed by a node that reads cell.name/cell.code (see CellNodeConverter)
+        Set<String> cellsAssigningValues = CellNodeConverter.cellValuesRead(treeUtil).keySet();
+        for (CellNodeDataDO cellNodeDataDO : batch.getLogicalUnit().getCellNodeDataDOs()) {
+            if (cellsAssigningValues.contains(cellNodeDataDO.getNodeId())) {
+                findOrAddRuleSet(makeCellNodeRuleSetName(cellNodeDataDO), "");
             }
         }
         return mapStorage.getRuleSetStepMap();
@@ -343,9 +363,11 @@ public class CommonProcessing {
                 .filter(signatureTerm -> signatureTerm.getName().equalsIgnoreCase(signatureItem.getName())).findFirst();
 
         // If signatureItem already exists with a direction of input/output and a new
-        // direction of input/output has come in then update direction to be inOut
-        // Also, if signatureItem already exists with a direction of input and a new
-        // direction of none has come in then update direction to be inOut
+        // direction of input/output has come in then update direction to be inOut.
+        // A term declared again with direction none (e.g. a request variable that a node reads through its identifier)
+        // keeps its direction: an input made inOut that way was echoed in the Scoring test output (37 such columns in
+        // EDMDCMX-21754), though nothing writes it. Steps that do write a term make it inOut through their mappings
+        // (Converter.addMissingVars).
         if (optionalSignatureTerm.isPresent()) {
             // Make sure names match exactly on case as contains() statement below seems to be case sensitive
             signatureItem.setName(optionalSignatureTerm.get().getName());
@@ -354,9 +376,6 @@ public class CommonProcessing {
                         && SignatureTerm.DirectionEnum.OUTPUT.equals(optionalSignatureTerm.get().getDirection())
 
                         || OUTPUT_DIRECTION.equals(direction) && SignatureTerm.DirectionEnum.INPUT
-                                .equals(optionalSignatureTerm.get().getDirection())
-
-                        || NONE_DIRECTION.equals(direction) && SignatureTerm.DirectionEnum.INPUT
                                 .equals(optionalSignatureTerm.get().getDirection())) {
                 optionalSignatureTerm.get().setDirection(SignatureTerm.DirectionEnum.INOUT);
                 signatureItem.setDirection(SignatureTerm.DirectionEnum.INOUT);
@@ -623,7 +642,7 @@ public class CommonProcessing {
                 }
                 String value = expression == null || "Missing".equals(expression)
                     ? getMissingValue(getCalculatedItemDataType(calculatedItemDO.getCalculatedItemType()))
-                    : transferInSIDFormat(expression, variableTargets, calculatedTerms);
+                    : toDs2(calculatedItemDO, transferInSIDFormat(expression, variableTargets, calculatedTerms));
                 Action action = new Action();
                 action.setType("complex");
                 action.setExpression(calculatedTerms.get(item) + "=" + value);
@@ -1040,6 +1059,7 @@ public class CommonProcessing {
                             return null;
                         }
                         globalVariable.setId(codeFile.getId());
+                        createdGlobalVariables.add(globalVariableName);
                         return activateGlobalVariable(globalVariableName, globalVariable,
                                 response.getHeaders().getFirst(HttpHeaders.ETAG));
                     }
@@ -1476,17 +1496,21 @@ public class CommonProcessing {
         return term != null && requestTermNames.contains(term.toLowerCase(Locale.ROOT));
     }
 
+    private boolean isReplyTerm(String term) {
+        return term != null && replyTermNames.contains(term.toLowerCase(Locale.ROOT));
+    }
+
     /**
      * The Decision term holding a process input's literal, calculated or unset value, which the node's
      * {@code _input_values} RuleSet writes and its code file step reads: {@code term}, the input's own name, unless a
-     * request variable has that name. Request variables have no source prefix, so writing the input there would
-     * overwrite the caller's value; the input then gets a term of its own node ({@link #nodePrivateTerm}, e.g.
-     * {@code Amount_1}).
+     * request or reply variable has that name. Request and reply variables have no source prefix, so writing the input
+     * there would overwrite the caller's value or the reply; the input then gets a term of its own node
+     * ({@link #nodePrivateTerm}, e.g. {@code Amount_1}).
      *
      * @param inputValuesRuleSetName the node's {@code _input_values} RuleSet, null when it has none (term is kept)
      */
     public String processInputValueTerm(String term, String inputValuesRuleSetName, String inputName) {
-        if (inputValuesRuleSetName == null || !isRequestTerm(term)) {
+        if (inputValuesRuleSetName == null || !isRequestTerm(term) && !isReplyTerm(term)) {
             return term;
         }
         return nodePrivateTerm(inputValuesRuleSetName, inputName);
@@ -1505,7 +1529,8 @@ public class CommonProcessing {
         return nodePrivateTerms.computeIfAbsent(nodeKey + '\u0000' + base.toLowerCase(Locale.ROOT), key -> {
             int number = 1;
             String term = base + "_" + number;
-            while (!usedNodePrivateTerms.add(term.toLowerCase(Locale.ROOT)) || isRequestTerm(term) || isNodeOutputTerm(term)) {
+            while (!usedNodePrivateTerms.add(term.toLowerCase(Locale.ROOT)) || isRequestTerm(term) || isReplyTerm(term)
+                    || isNodeOutputTerm(term)) {
                 term = base + "_" + ++number;
             }
             return term;
@@ -1572,6 +1597,11 @@ public class CommonProcessing {
         return makeNameValid(assignmentNodeDataDO.getNodeName() + "_" + assignmentNodeDataDO.getNodeId());
     }
 
+    /** RuleSet assigning a cell's name/code for the nodes after it that read them (CellNodeConverter). */
+    public String makeCellNodeRuleSetName(CellNodeDataDO cellNodeDataDO) {
+        return makeNameValid(cellNodeDataDO.getNodeName() + "_" + cellNodeDataDO.getNodeId() + "_cell_values");
+    }
+
     public String makeStagedTreatmentName(StagedTreatmentsNodeDataDO stagedTreatmentsNodeDataDO) {
         return makeNameValid(stagedTreatmentsNodeDataDO.getNodeName() + "_" + stagedTreatmentsNodeDataDO.getNodeId());
     }
@@ -1626,6 +1656,96 @@ public class CommonProcessing {
         }
     }
 
+    /**
+     * Creates, or finds, the Viya global variable of every {@code <<globals.X>>} reference in a calculated expression.
+     * Nodes that pick a global create it through {@link #checkForGlobalVariable}, but a global used only in
+     * expressions was never created, so the Decision declared {@code GlobalX} untyped and without a global variable:
+     * ID generated {@code dcl unknown "GlobalX"} and the Scoring test failed to compile (EDMDCMX-21754). The type comes
+     * from a typed reference elsewhere in the extract, else from an existing global on the target, else from the
+     * expressions ({@link #inferGlobalType}); RTDM's {@code GlobalVariableReferences} list types every global as String.
+     * The global's actual type types the calculated RuleSet terms that read it.
+     */
+    private void registerExpressionGlobals(List<CalculatedItemDO> items, Map<String, String> inputDataTypes) {
+        Map<String, List<String>> expressionsByGlobal = new LinkedHashMap<>();
+        Map<String, List<String>> expressionsByIdentifier = new LinkedHashMap<>();
+        for (CalculatedItemDO item : items) {
+            String expression = item.getExpression();
+            Matcher references = CALCULATED_REFERENCE.matcher(expression == null ? "" : expression);
+            while (references.find()) {
+                if (GLOBALS_FOLDER.equals(references.group(1))) {
+                    expressionsByGlobal.computeIfAbsent(references.group(2), name -> new ArrayList<>()).add(expression);
+                } else if (IDENTIFIERS_FOLDER.equals(references.group(1))) {
+                    expressionsByIdentifier.computeIfAbsent(references.group(2), name -> new ArrayList<>()).add(expression);
+                }
+            }
+        }
+        // An identifier no node writes (none in the extract's flow links to it) is missing at run time, as in RTDM, but
+        // its term still needs a type: untyped, ID declared "dcl unknown" (e.g. a release date read only by a calculated item)
+        expressionsByIdentifier.forEach((name, expressions) -> {
+            String term = sanitizeVariableName(SOURCE_IDENTIFIER + "." + name);
+            String key = term.toLowerCase(Locale.ROOT);
+            if (nodeOutputReference(IDENTIFIERS_FOLDER + "." + name) == null && !inputDataTypes.containsKey(key)
+                    && !mapStorage.getNodeOutputDataTypes().containsKey(key)) {
+                String type = inferReferenceType(IDENTIFIERS_FOLDER, name, expressions);
+                inputDataTypes.put(key, type);
+                expressionIdentifierTypes.put(term, type);
+            }
+        });
+        expressionsByGlobal.forEach((name, expressions) -> {
+            String term = sanitizeVariableName(SOURCE_GLOBAL + "." + name);
+            String key = term.toLowerCase(Locale.ROOT);
+            String declaredType = inputDataTypes.get(key);
+            String type = declaredType != null ? declaredType : inferReferenceType(GLOBALS_FOLDER, name, expressions);
+            GlobalVariable global = mapStorage.getGlobalVariableMap().get(term);
+            if (global == null) {
+                global = createGlobalVariable(term, type);
+            }
+            if (global == null) {
+                log.warn("Global variable '{}' read by calculated items could not be created or found on the target; "
+                    + "the Decision cannot read it", name);
+                return;
+            }
+            inputDataTypes.put(key, getDatatypeOfVar(global.getDataType()).getValue());
+            expressionGlobalTerms.add(term);
+            if (declaredType == null && createdGlobalVariables.contains(term)) {
+                log.warn("Global variable '{}' is only read by calculated items, so the extract does not give its type: "
+                    + "created as {} with a default value. Check its type and set its value on the target.",
+                    name, global.getDataType());
+            }
+        });
+    }
+
+    /**
+     * Type of a global or identifier that only calculated expressions read ({@code <<folder.name>>}): numeric when an
+     * expression computes with it or uses it as an IIF condition (RTDM booleans are numeric), otherwise string, which
+     * is how the customer extracts use most of them (SUBSTR arguments, comparisons with quoted literals).
+     */
+    static String inferReferenceType(String folder, String name, List<String> expressions) {
+        String reference = Pattern.quote("<<" + folder + "." + name + ">>");
+        Pattern numeric = Pattern.compile("[*/+-]\\s*" + reference + "|" + reference + "\\s*[*/+-]"
+            + "|(?i:IIF)\\(\\s*" + reference + "\\s*,");
+        for (String expression : expressions) {
+            if (numeric.matcher(expression).find()) {
+                return DECIMAL_CONSTANT;
+            }
+        }
+        return STRING_CONSTANT;
+    }
+
+    /**
+     * Declares the globals, and the identifiers no node writes, that calculated expressions read (see
+     * {@link #registerExpressionGlobals}) on the Decision, typed.
+     */
+    public void addExpressionGlobalSignatureTerms(Decision decision) {
+        expressionGlobalTerms.forEach(term -> addNewSignatureItemGlobalVariable(term, NONE_DIRECTION, decision));
+        expressionIdentifierTypes.forEach((term, type) -> {
+            SignatureTerm signatureItem = new SignatureTerm();
+            signatureItem.setName(term);
+            signatureItem.setDataType(getDatatypeOfVar(type));
+            checkSignatureTermForDuplicate(NONE_DIRECTION, decision, signatureItem);
+        });
+    }
+
     private void addRulesetForCalculatedItem(CalculatedItemDO calculatedItemDO, Map<String, String> requestDataTypes) {
         try {
             String ruleSetName = makeCalculatedDataItemRuleSetName(calculatedItemDO);
@@ -1662,7 +1782,7 @@ public class CommonProcessing {
             if ("Missing".equals(expression)){
                 value = getMissingValue(dataType);
             }else{
-                value = transferInSIDFormat(expression,varsInExpresion);
+                value = toDs2(calculatedItemDO, transferInSIDFormat(expression,varsInExpresion));
             }
 
             String calculatedVariableName = sanitizeAndReduceVariableName(SOURCE_CALCULATED_DATA_ITEM + "." + calculatedItemDO.getName());
@@ -1736,8 +1856,56 @@ public class CommonProcessing {
 
     private static final String HASHED_TERM_PREFIX = "h";
 
+    /**
+     * Translates a calculated item's expression (variables already replaced by terms) into DS2; see
+     * {@link RtdmExpressionTranslator}. A function it cannot translate is kept and reported, as the action will not
+     * compile until the item is rewritten in ID.
+     */
+    private String toDs2(CalculatedItemDO item, String expression) {
+        RtdmExpressionTranslator.Result result = RtdmExpressionTranslator.translate(expression,
+            STRING_CONSTANT.equals(getCalculatedItemDataType(item.getCalculatedItemType())));
+        if (!result.unsupportedFunctions().isEmpty()) {
+            log.warn("Calculated data item '{}' uses RTDM functions that are not translated to DS2: {}. Its RuleSet "
+                + "action will not compile until it is rewritten in ID.", item.getName(), result.unsupportedFunctions());
+        }
+        return result.expression();
+    }
+
     private String transferInSIDFormat(String expression, Map<String, String> variableTargets) {
         return transferInSIDFormat(expression, variableTargets, Collections.emptyMap());
+    }
+
+    /**
+     * Joins the lines of an expression with spaces, except inside quoted literals. ID ends a statement at every line
+     * break of a complex action that does not follow ';', ',' or '(' (viya-decisions-framework
+     * RuleSetVelocityCodeGenerator.normalizeSemicolon), so RTDM's multi-line calculated expressions, e.g.
+     * "IIF(\nDATDIF(...)\n>=0,TRUE,FALSE)", failed to compile in a Scoring test (EDMDCMX-21754).
+     */
+    static String joinLines(String expression) {
+        StringBuilder joined = new StringBuilder(expression.length());
+        char quote = 0;
+        boolean pendingBreak = false;
+        for (int i = 0; i < expression.length(); i++) {
+            char c = expression.charAt(i);
+            if (quote == 0 && (c == '\n' || c == '\r')) {
+                pendingBreak = true;
+                continue;
+            }
+            if (pendingBreak) {
+                if (joined.length() > 0 && !Character.isWhitespace(joined.charAt(joined.length() - 1))
+                        && !Character.isWhitespace(c)) {
+                    joined.append(' ');
+                }
+                pendingBreak = false;
+            }
+            if (quote == 0 && (c == '\'' || c == '"')) {
+                quote = c;
+            } else if (c == quote) {
+                quote = 0;
+            }
+            joined.append(c);
+        }
+        return joined.toString();
     }
 
     /**
@@ -1827,7 +1995,7 @@ public class CommonProcessing {
             matcher.appendReplacement(outputBuffer, Matcher.quoteReplacement(modifiedVar));
         }
         matcher.appendTail(outputBuffer);
-        return outputBuffer.toString();
+        return joinLines(outputBuffer.toString());
     }
 
     /**
@@ -2184,6 +2352,7 @@ public class CommonProcessing {
         outputs.clear();
         mapStorage.getNodeOutputDataTypes().clear();
         requestTermNames.clear();
+        replyTermNames.clear();
         nodePrivateTerms.clear();
         usedNodePrivateTerms.clear();
         if (batch == null || batch.getLogicalUnit() == null) {
@@ -2193,6 +2362,13 @@ public class CommonProcessing {
             String name = variable.getName() != null && !variable.getName().isEmpty() ? variable.getName() : variable.getPhysicalName();
             if (name != null) {
                 requestTermNames.add(requestTermName(name).toLowerCase(Locale.ROOT));
+            }
+        }
+        for (ReplyNodeDataDO replyNode : batch.getLogicalUnit().getReplyNodeDataDOs()) {
+            for (ReplyNodeDataDO.EventReply.ReplyVars.IBVariableDO variable : ReplyNodeConverter.getIbVariableDOS(replyNode)) {
+                if (variable.getName() != null && !variable.getName().isEmpty()) {
+                    replyTermNames.add(requestTermName(variable.getName()).toLowerCase(Locale.ROOT));
+                }
             }
         }
         // An identifier fed by a Start request variable lives in that request variable's term: the caller supplies the

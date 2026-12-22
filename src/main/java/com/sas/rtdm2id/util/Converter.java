@@ -49,6 +49,9 @@ public class Converter {
     private final StagedTreatmentConverter stagedTreatmentConverter;
     private final TreeUtil treeUtil;
     private final MapStorage mapStorage;
+    private final CellNodeConverter cellNodeConverter;
+    /** Per createDecision call: cells whose name/code nodes after them read (see CellNodeConverter). */
+    private Map<String, Set<CellNodeConverter.CellValue>> cellValuesRead = Map.of();
 
     public Converter(ProcessNodeConverter processNodeConverter, SubDiagramNodeConverter subDiagramNodeConverter,
             ReplyNodeConverter replyNodeConverter, MultiSelectNodeConverter multiSelectNodeConverter,
@@ -68,6 +71,7 @@ public class Converter {
         this.stagedTreatmentConverter = stagedTreatmentConverter;
         this.treeUtil = treeUtil;
         this.mapStorage = mapStorage;
+        this.cellNodeConverter = new CellNodeConverter(commonProcessing, mapStorage);
     }
 
     public Decision createDecision(Batch batch,
@@ -112,11 +116,12 @@ public class Converter {
             replyOutVariable.setTypeDescription(DATAGRID_CONSTANT);
             processEventVars(decision, replyOutVariable, OUTPUT_DIRECTION, replyOutVariable.getValue());
         }
-        // The Decision's interface is what RTDM defines on the Start node: request variables in, reply variables out
-        Set<String> interfaceTerms = new HashSet<>();
+        // The Decision's interface is what RTDM defines on the Start node: request variables in, reply variables out,
+        // a variable that is both inOut
+        Map<String, SignatureTerm.DirectionEnum> interfaceTerms = new HashMap<>();
         for (SignatureTerm term : decision.getSignature()) {
             if (term.getName() != null && !SignatureTerm.DirectionEnum.NONE.equals(term.getDirection())) {
-                interfaceTerms.add(term.getName().toLowerCase(Locale.ROOT));
+                interfaceTerms.put(term.getName().toLowerCase(Locale.ROOT), term.getDirection());
             }
         }
 
@@ -124,6 +129,7 @@ public class Converter {
         // parents. Each walk below therefore remembers what it has already expanded so that the work stays
         // proportional to the size of the RTDM diagram instead of the number of paths through it.
         GenericTreeNode<Short> root = tree.getRoot();
+        cellValuesRead = CellNodeConverter.cellValuesRead(treeUtil);
         walkTree(root, decision, Collections.newSetFromMap(new IdentityHashMap<>()));
         commonProcessing.writeCalculatedNodeGroups();
         connectConditionsInsideMap(root);
@@ -137,6 +143,7 @@ public class Converter {
         decision.setFlow(conditionDecisionStep);
         labelBranchCasesWithCellNames(decision);
         addCalculatedItemSignatureTerms(batch, decision);
+        commonProcessing.addExpressionGlobalSignatureTerms(decision);
         addMissingVars(decision);
         keepOnlyInterfaceTermsPublic(decision, interfaceTerms);
         return decision;
@@ -147,12 +154,17 @@ public class Converter {
      * sub-decision exposes its input/output terms to the calling step, which must map each of them; exposing the
      * flow's internal terms made ID reject the parent with hundreds of "Mapping ... is invalid" errors. Global variable
      * terms keep their own direction handling (see updateSignatureDirection).
+     * <p>
+     * Interface terms keep the direction the Start node gives them, whatever the steps do with them: as in RTDM, the
+     * reply variables are what the Decision returns. A request variable a node overwrites stays an input (the steps
+     * after it read the new value, the caller does not get it back); making it inOut made ID's Scoring test return it
+     * as an extra output column (EDMDCMX-21754).
      */
-    private void keepOnlyInterfaceTermsPublic(Decision decision, Set<String> interfaceTerms) {
+    private void keepOnlyInterfaceTermsPublic(Decision decision, Map<String, SignatureTerm.DirectionEnum> interfaceTerms) {
         for (SignatureTerm term : decision.getSignature()) {
-            if (term.getName() != null && term.getGlobalVariableId() == null
-                    && !interfaceTerms.contains(term.getName().toLowerCase(Locale.ROOT))) {
-                term.setDirection(SignatureTerm.DirectionEnum.NONE);
+            if (term.getName() != null && term.getGlobalVariableId() == null) {
+                term.setDirection(interfaceTerms.getOrDefault(term.getName().toLowerCase(Locale.ROOT),
+                    SignatureTerm.DirectionEnum.NONE));
             }
         }
     }
@@ -370,6 +382,13 @@ public class Converter {
             case "assignment":
                 AssignmentNodeDataDO assignmentNodeDataDO = (AssignmentNodeDataDO) rtdmObject.getObject();
                 stepList = assignmentNodeConverter.createAssignment(assignmentNodeDataDO,decision, objId);
+                break;
+            case "cell":
+                // A cell has steps only when a node after it reads its name or code; such a cell's branch then
+                // starts with them (CommonProcessing.createConditionBranch)
+                CellNodeDataDO cellNodeDataDO = (CellNodeDataDO) rtdmObject.getObject();
+                stepList = cellNodeConverter.createCellValueStep(cellNodeDataDO,
+                    cellValuesRead.get(cellNodeDataDO.getNodeId()), decision);
                 break;
             // Below this line are unsupported nodes
             // Unsupported nodes will be converted into Code File nodes

@@ -51,6 +51,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -1156,6 +1157,40 @@ class CrossTableNodeConverterTest {
         assertEquals("UpstreamNodeOutputs_OutputCharacterNominal", step.getMappings().get(2).getTargetDecisionTermName());
         // Cross-Table steps go through addStep so fan-in into the node is cross-branch linked
         org.mockito.Mockito.verify(processing).addStep(org.mockito.ArgumentMatchers.anyList(), eq(step), eq(source.getNodeId()));
+        }
+
+        @Test
+        void computesACalculatedItemTheTableReadsBeforeTheTable() {
+            // A tiering table read ROUND(score) as a calculated item that nothing computed: every tier was empty
+            CrossTableNodeDataDO source = createNode(false, false);
+            source.getRowCriteria().setVarRefDO(varRef("WHOLE_SCORE", "calculatedDataItems.WHOLE_SCORE", "Numeric"));
+            SegmentationTree.SignatureTerm row = signatureTerm("CalculatedDataItemWHOLE_SCORE", "decimal", "input");
+            SegmentationTree.SignatureTerm output = signatureTerm("Tier", "string", "output");
+            MapStorage storage = new MapStorage();
+            storage.getSegmentationTreeSignatureMap().put((short) 9, List.of(row, output));
+            storage.getCustomObjectStepHashMap().put((short) 9, new CustomObjectStep());
+            CommonProcessing processing = mockCommonProcessing(source);
+            when(processing.nodeOutputTermName(anyString())).thenAnswer(invocation -> invocation.getArgument(0));
+            Step calculated = new Step().type(Step.TypeEnum.RULESET);
+            when(processing.checkForCalcVariable(eq("calculatedDataItems.WHOLE_SCORE"), eq("Numeric"),
+                    org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.isNull(), eq("WHOLE_SCORE"),
+                    eq(source.getNodeId())))
+                .thenAnswer(invocation -> {
+                    List<Step> steps = invocation.getArgument(2);
+                    steps.add(calculated);
+                    return true;
+                });
+
+            List<Step> steps = new CrossTableNodeConverter(storage, processing)
+                .addSegmentationTreeStep(source, new Decision(), (short) 9, "tiers");
+
+            assertEquals(2, steps.size());
+            assertSame(calculated, steps.get(0));
+            assertEquals(Step.TypeEnum.CUSTOM_OBJECT, steps.get(1).getType());
+            // The column variable is not a calculated item: checked, but nothing is added for it
+            org.mockito.Mockito.verify(processing).checkForCalcVariable(
+                eq(source.getColumnCriteria().getVarRefDO().getVarInfoId()), any(), org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.isNull(), any(), eq(source.getNodeId()));
         }
 
         @Test

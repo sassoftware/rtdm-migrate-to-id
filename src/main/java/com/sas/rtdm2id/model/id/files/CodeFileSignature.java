@@ -7,7 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The signature of an existing Viya code file ({@code GET /decisions/codeFiles/{id}}), read leniently: ID derives the
+ * An existing Viya code file ({@code GET /decisions/codeFiles/{id}}) and its signature, read leniently: ID derives the
  * terms from the code itself (e.g. an SQL code file's output data grid is named after the code file), so a step must
  * map exactly these names. Types and directions are kept as text so values not modelled elsewhere do not fail parsing.
  */
@@ -16,6 +16,8 @@ import java.util.List;
 public class CodeFileSignature {
     private String id;
     private String name;
+    // The Files service file holding the code ({@code /files/files/{id}}; its text is at {@code <fileUri>/content})
+    private String fileUri;
     private List<Term> signature = new ArrayList<>();
 
     @Data

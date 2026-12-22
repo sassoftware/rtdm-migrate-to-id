@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -412,7 +413,8 @@ public class ProcessNodeConverter {
                         codeStep.setType(codeFile.getType().getValue());
                         mapStorage.getCustomObjectStepHashMap().put(process.getObjid(), codeStep);
                         // A reused code file may have been created from another campaign's version of the process
-                        recordCodeFileSignature(process.getObjid(), codeFile.getId());
+                        CodeFileSignature existing = recordCodeFileSignature(process.getObjid(), codeFile.getId());
+                        checkReusedCodeFile(codeFile, existing);
                     }
                 }
             }
@@ -622,9 +624,9 @@ public class ProcessNodeConverter {
      * Reads the signature ID derived for a code file, so the step can be aligned with it (see
      * {@link #alignWithCodeFileSignature}). Without it the step keeps the mappings built from the extract.
      */
-    private void recordCodeFileSignature(Short objId, String codeFileId) {
+    private CodeFileSignature recordCodeFileSignature(Short objId, String codeFileId) {
         if (objId == null || codeFileId == null) {
-            return;
+            return null;
         }
         try {
             ResponseEntity<CodeFileSignature> response = restTemplate.exchange(
@@ -635,10 +637,92 @@ public class ProcessNodeConverter {
             if (body != null && body.getSignature() != null && !body.getSignature().isEmpty()) {
                 mapStorage.getCodeFileSignatures().put(objId, body.getSignature());
             }
+            return body;
         } catch (RestClientException | URISyntaxException e) {
             log.warn("Could not read the signature of code file {}; its step mappings are not checked against it: {}",
                 codeFileId, e.getMessage());
+            return null;
         }
+    }
+
+    /**
+     * Checks a reused DS2 code file for code a Scoring test rejects. Code files are found by process name (or model id)
+     * and never rewritten, so one created by an earlier tool version keeps that version's code: before 0.16.0 a model's
+     * code file started with a {@code // Model from RTDM} line (see {@link #modelHeader}), and CAS DS2 rejects a
+     * {@code //} comment before the package ("Parse encountered '/' when expecting one of: DATA TABLE"); tap_logger
+     * was declared without its package keyword (see {@link #scoringTestDefect}). Other differences are not checked:
+     * the same process legitimately has other code in other campaigns (other versions, node names in placeholder
+     * comments). A code file whose code cannot be read is not checked.
+     */
+    private void checkReusedCodeFile(CodeFile codeFile, CodeFileSignature existing) {
+        if (codeFile.getType() != CodeFile.TypeEnum.DECISIONDS2CODEFILE) {
+            return;
+        }
+        String fileUri = existing != null && existing.getFileUri() != null ? existing.getFileUri() : codeFile.getFileUri();
+        if (fileUri == null) {
+            return;
+        }
+        String code;
+        try {
+            ResponseEntity<String> response = restTemplate.exchange(
+                ViyaApi.createUri(mapStorage.getBaseIp(), fileUri + "/content", mapStorage.getProtocol()), HttpMethod.GET,
+                ViyaApi.createGetDecisionCollectionOrGlobalVariableRevision(mapStorage.getAccessToken()), String.class);
+            code = response == null ? null : response.getBody();
+        } catch (RestClientException | URISyntaxException e) {
+            log.warn("Could not read the code of code file {}; it is reused without checking it: {}", codeFile.getName(),
+                e.getMessage());
+            return;
+        }
+        String defect = code == null ? null : scoringTestDefect(code);
+        if (defect != null) {
+            mapStorage.getStaleCodeFiles().add(codeFile.getName() + " (" + defect + ")");
+        }
+    }
+
+    private static final Pattern PACKAGE_STATEMENT = Pattern.compile("^\\s*package\\b", Pattern.MULTILINE | Pattern.CASE_INSENSITIVE);
+    private static final Pattern LINE_COMMENT = Pattern.compile("^\\s*//", Pattern.MULTILINE);
+    private static final Pattern PACKAGE_DECLARED_WITHOUT_KEYWORD = Pattern.compile(
+            "\\b(?:dcl|declare)\\s+(?:logger|hash)\\s+\\w+", Pattern.CASE_INSENSITIVE);
+
+    /** Whether DS2 code has a {@code //} comment line before its package statement, which CAS DS2 rejects. */
+    static boolean hasLineCommentBeforePackage(String code) {
+        Matcher packageStatement = PACKAGE_STATEMENT.matcher(code);
+        String beforePackage = packageStatement.find() ? code.substring(0, packageStatement.start()) : code;
+        return LINE_COMMENT.matcher(beforePackage).find();
+    }
+
+    /**
+     * What, in DS2 code written by an earlier version of this tool, makes a Scoring test fail, or null: a {@code //}
+     * comment line before the package (a '// Model from RTDM' header, before 0.16.0), or a tap_logger/tap_hash
+     * converted without its {@code package} keyword ({@code declare logger logger();}, with tap_logger calls such as
+     * {@code logger.trace(...)} the DS2 logger does not have).
+     */
+    static String scoringTestDefect(String code) {
+        if (hasLineCommentBeforePackage(code)) {
+            return "// comment line before the package statement; change it to a /* ... */ comment";
+        }
+        Matcher declaration = PACKAGE_DECLARED_WITHOUT_KEYWORD.matcher(code);
+        if (declaration.find()) {
+            return "'" + declaration.group() + "' without the package keyword; declare it as 'package "
+                + declaration.group().replaceFirst("(?i)^(?:dcl|declare)\\s+", "")
+                + "' and change logger calls such as .trace(msg) to .log('t', msg)";
+        }
+        return null;
+    }
+
+    /**
+     * Stops the migration, before any RuleSet is written, when it would reuse a code file that makes a Scoring test
+     * fail. The code file is not changed: other Decisions use it, and it may have been edited in ID.
+     */
+    public void verifyReusedCodeFiles() {
+        Set<String> stale = mapStorage.getStaleCodeFiles();
+        if (stale.isEmpty()) {
+            return;
+        }
+        throw new IllegalStateException("Existing code file(s) written by an earlier version of this tool have DS2"
+            + " code that makes a Scoring test fail: " + String.join("; ", stale) + ". Fix the code in ID (Decisions"
+            + " that already use the code files are fixed too), or delete the code files and any Decision that uses"
+            + " them, then migrate again.");
     }
 
     /**
@@ -889,11 +973,40 @@ public class ProcessNodeConverter {
         return INT_TYPE_PATTERN.matcher(ds2code).replaceAll(DOUBLE_CONSTANT);
     }
 
-    private static String convertTapPackages(String ds2code) {
+    /**
+     * Replaces RTDM's tap_* packages. tap_hash and tap_logger become the DS2 packages hash and logger, which keep the
+     * {@code package} keyword: CAS DS2 rejects {@code declare logger logger();} ("Parse encountered identifier when
+     * expecting one of: type SET"). The DS2 logger has no level methods, so tap_logger calls such as
+     * {@code logger.trace(msg)} become {@code logger.log('t', msg)} ("Invalid package method trace" otherwise).
+     */
+    static String convertTapPackages(String ds2code) {
+        ds2code = convertTapLoggerCalls(ds2code);
         ds2code = TAP_DATETIME_PACKAGE_PATTERN.matcher(ds2code).replaceAll(DOUBLE_CONSTANT);
-        ds2code = TAP_HASH_PACKAGE_PATTERN.matcher(ds2code).replaceAll(DS2_HASH_CONSTANT.trim());
-        ds2code = TAP_LOGGER_PACKAGE_PATTERN.matcher(ds2code).replaceAll(DS2_LOGGER_CONSTANT.trim());
+        ds2code = TAP_HASH_PACKAGE_PATTERN.matcher(ds2code).replaceAll("package " + DS2_HASH_CONSTANT.trim());
+        ds2code = TAP_LOGGER_PACKAGE_PATTERN.matcher(ds2code).replaceAll("package " + DS2_LOGGER_CONSTANT.trim());
         ds2code = TAP_SQLTABLE_PACKAGE_PATTERN.matcher(ds2code).replaceAll(DS2_DATAGRID);
+        return ds2code;
+    }
+
+    private static final Pattern TAP_LOGGER_VARIABLE_PATTERN = Pattern.compile(
+            "\\bpackage\\s+tap_logger\\s+(\\w+)", Pattern.CASE_INSENSITIVE);
+    /** DS2 logger package levels (SAS logging levels) of the tap_logger level methods. */
+    private static final Map<String, String> TAP_LOGGER_LEVELS = Map.of(
+            "trace", "t", "debug", "d", "info", "i", "warn", "w", "error", "e", "fatal", "f");
+
+    private static String convertTapLoggerCalls(String ds2code) {
+        Set<String> loggers = new LinkedHashSet<>();
+        Matcher declaration = TAP_LOGGER_VARIABLE_PATTERN.matcher(ds2code);
+        while (declaration.find()) {
+            loggers.add(declaration.group(1));
+        }
+        for (String logger : loggers) {
+            Pattern call = Pattern.compile("(?<![\\w.])(" + Pattern.quote(logger)
+                + "\\s*\\.\\s*)(trace|debug|info|warn|error|fatal)(\\s*\\(\\s*)(\\))?", Pattern.CASE_INSENSITIVE);
+            ds2code = call.matcher(ds2code).replaceAll(m -> Matcher.quoteReplacement(m.group(1) + "log" + m.group(3)
+                + "'" + TAP_LOGGER_LEVELS.get(m.group(2).toLowerCase(Locale.ROOT)) + "', "
+                + (m.group(4) != null ? "'')" : "")));
+        }
         return ds2code;
     }
 

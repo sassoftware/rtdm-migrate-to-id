@@ -49,6 +49,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static com.sas.rtdm2id.util.model.RTDM2IDConstants.STRING_CONSTANT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -331,6 +332,87 @@ class CommonProcessingTest {
                 "CalculatedDataItemloopA inOut", "undefined input"),
             signatures.getAllValues().get(1).getBody().getSignature().stream()
                 .map(term -> term.getName() + " " + term.getDirection()).toList());
+    }
+
+    @Test
+    void createsAndTypesTheGlobalsOnlyCalculatedItemsRead() throws Exception {
+        RestTemplate template = mock(RestTemplate.class);
+        MapStorage storage = groupedStorage();
+        CommonProcessing processing = groupedProcessing(template, storage, new TreeUtil());
+        stubRuleSetCreation(template);
+        stubGlobalCreation(template);
+        processing.createRuleSets(calculatedBatch("""
+            <FlowDO><CalculatedDataItemList>
+              <CalculatedItemDO><Name>released</Name><NodeId>calc1</NodeId><CalculatedItemType>4</CalculatedItemType>
+                <Expression>TOINT(SUBSTR(&lt;&lt;globals.ReleaseDate&gt;&gt;,1,4)) GE TOINT(SUBSTR(&lt;&lt;identifiers.Cutoff&gt;&gt;,1,4))</Expression></CalculatedItemDO>
+              <CalculatedItemDO><Name>days</Name><NodeId>calc2</NodeId><CalculatedItemType>4</CalculatedItemType>
+                <Expression>12 * &lt;&lt;globals.DaysPerMonth&gt;&gt;</Expression></CalculatedItemDO>
+            </CalculatedDataItemList></FlowDO>
+            """ + calculatedConsumerXml("consumer", "released", "days")));
+
+        // The extract gives no type, so it is taken from how the expressions use each global
+        ArgumentCaptor<HttpEntity> created = ArgumentCaptor.forClass(HttpEntity.class);
+        verify(template, atLeastOnce()).postForEntity(any(URI.class), created.capture(), eq(CodeFile.class));
+        assertEquals(List.of("GlobalReleaseDate string", "GlobalDaysPerMonth decimal"), created.getAllValues().stream()
+            .map(request -> (Map<?, ?>) request.getBody())
+            .map(body -> body.get("name") + " " + body.get("dataType")).toList());
+
+        Decision decision = new Decision();
+        processing.addExpressionGlobalSignatureTerms(decision);
+        // An identifier no node writes is declared typed too (it has no global variable)
+        assertEquals(List.of("GlobalReleaseDate string global-id", "GlobalDaysPerMonth decimal global-id",
+                "IdentifierCutoff string null"),
+            decision.getSignature().stream()
+                .map(term -> term.getName() + " " + term.getDataType() + " " + term.getGlobalVariableId()).toList());
+
+        List<Step> steps = new ArrayList<>();
+        processing.checkForCalcVariable("calculatedDataItems.released", "double", steps, null, "released", "consumer");
+        processing.checkForCalcVariable("calculatedDataItems.days", "double", steps, null, "days", "consumer");
+        processing.writeCalculatedNodeGroups();
+        ArgumentCaptor<HttpEntity<RuleSet>> signatures = ArgumentCaptor.forClass(HttpEntity.class);
+        verify(template, atLeastOnce()).exchange(any(URI.class), eq(HttpMethod.PUT), signatures.capture(), eq(RuleSet.class));
+        // The RuleSet reads each global under a term of the global's type ("any" failed the Scoring test)
+        assertEquals(Set.of("ReleaseDate string", "Cutoff string", "DaysPerMonth decimal"),
+            signatures.getValue().getBody().getSignature().stream()
+                .filter(term -> "input".equals(term.getDirection()))
+                .map(term -> term.getName() + " " + term.getDataType()).collect(Collectors.toSet()));
+    }
+
+    @Test
+    void infersTheTypeOfAGlobalFromHowExpressionsUseIt() {
+        assertEquals("string", CommonProcessing.inferReferenceType("globals", "G", List.of("SUBSTR(<<globals.G>>,6,2)")));
+        assertEquals("string", CommonProcessing.inferReferenceType("globals", "G", List.of("IIF(<<events.x>> EQ '1', <<globals.G>>, 'a')")));
+        assertEquals("decimal", CommonProcessing.inferReferenceType("globals", "G", List.of("'a'", "<<events.x>> * <<globals.G>> /12")));
+        assertEquals("decimal", CommonProcessing.inferReferenceType("globals", "G", List.of("<<globals.G>> + round(1)")));
+        assertEquals("decimal", CommonProcessing.inferReferenceType("globals", "G", List.of("IIF( <<globals.G>> , 1, 2)")));
+    }
+
+    @Test
+    void writesCalculatedExpressionsOnOneLineOutsideQuotedLiterals() {
+        // ID ends a complex action statement at a line break after ')', which broke RTDM's multi-line expressions
+        assertEquals("IIF( DATDIF( MDY(a), MDY(b)) >=0,TRUE,FALSE)",
+            CommonProcessing.joinLines("IIF(\nDATDIF(\r\nMDY(a), MDY(b))\n>=0,TRUE,FALSE)"));
+        assertEquals("IIF(x EQ 'a\nb', \"it's\nhere\", 'c''d') + 1",
+            CommonProcessing.joinLines("IIF(x EQ 'a\nb', \"it's\nhere\",\n'c''d')\n + 1"));
+    }
+
+    private static void stubGlobalCreation(RestTemplate template) {
+        CodeFile createdGlobal = new CodeFile();
+        createdGlobal.setId("global-id");
+        HttpHeaders headers = new HttpHeaders();
+        headers.setETag("\"etag\"");
+        when(template.postForEntity(any(URI.class), any(HttpEntity.class), eq(CodeFile.class)))
+            .thenReturn(new ResponseEntity<>(createdGlobal, headers, HttpStatus.CREATED));
+        when(template.postForEntity(any(URI.class), any(HttpEntity.class), eq(GlobalVariable.class)))
+            .thenReturn(new ResponseEntity<>(new GlobalVariable(), HttpStatus.CREATED));
+        Item revision = new Item();
+        revision.setId("revision-id");
+        GlobalVariableCollection revisions = new GlobalVariableCollection();
+        revisions.setItems(Collections.singletonList(revision));
+        when(template.exchange(any(URI.class), eq(HttpMethod.GET), any(HttpEntity.class), eq(GlobalVariableCollection.class)))
+            .thenReturn(new ResponseEntity<>(revisions, HttpStatus.OK));
+        when(template.exchange(any(URI.class), eq(HttpMethod.PUT), any(HttpEntity.class), eq(String.class)))
+            .thenReturn(new ResponseEntity<>("revision-id", HttpStatus.OK));
     }
 
     private static Batch calculatedBatch(String content) throws Exception {
@@ -641,6 +723,52 @@ class CommonProcessingTest {
         assertEquals("ExporDataGridGroovy_Exposicao_v201dsRetorno", decision.getSignature().get(0).getName());
         assertEquals(SignatureTerm.DataTypeEnum.STRING, decision.getSignature().get(0).getDataType());
         assertNull(processing.nodeOutputDataType("events.interactionID"));
+    }
+
+    @Test
+    void requestTermReadByANodeStaysAnInput() {
+        // A node reading a request variable (e.g. through its identifier) declares the term again with direction none;
+        // that must not make it inOut, or the Scoring test echoes it as an output. Only a write does.
+        CommonProcessing processing = new CommonProcessing(mock(RestTemplate.class), new MapStorage(), new TreeUtil());
+        Decision decision = new Decision();
+        processing.checkSignatureTermForDuplicate("input", decision, term("ACCT_PAYBL_AM"));
+
+        processing.checkSignatureTermForDuplicate("none", decision, term("acct_paybl_am"));
+        assertEquals(1, decision.getSignature().size());
+        assertEquals(SignatureTerm.DirectionEnum.INPUT, decision.getSignature().get(0).getDirection());
+
+        processing.checkSignatureTermForDuplicate("output", decision, term("ACCT_PAYBL_AM"));
+        assertEquals(1, decision.getSignature().size());
+        assertEquals(SignatureTerm.DirectionEnum.INOUT, decision.getSignature().get(0).getDirection());
+    }
+
+    private static SignatureTerm term(String name) {
+        SignatureTerm term = new SignatureTerm();
+        term.setName(name);
+        term.setDataType(SignatureTerm.DataTypeEnum.DECIMAL);
+        return term;
+    }
+
+    @Test
+    void literalProcessInputNeverOverwritesARequestOrReplyTerm() throws Exception {
+        // A reply variable whose term differs from a process input only in case (Transaction_ID / TRANSACTION_ID) is
+        // the same ID term: the process's literal value would overwrite the reply
+        CommonProcessing processing = new CommonProcessing(mock(RestTemplate.class), new MapStorage(), new TreeUtil());
+        processing.registerNodeOutputs((Batch) JAXBContext.newInstance(Batch.class).createUnmarshaller().unmarshal(new StringReader("""
+            <Batch><LogicalUnit>
+              <StartNodeDataDO><NodeId>start</NodeId><Event><RequestVars>
+                <IBVariableDO><Name>Amount</Name><TypeDescription>decimal</TypeDescription></IBVariableDO>
+              </RequestVars></Event></StartNodeDataDO>
+              <ReplyNodeDataDO><NodeId>reply</NodeId><EventReply><ReplyVars>
+                <IBVariableDO><Name>Transaction_ID</Name><TypeDescription>string</TypeDescription></IBVariableDO>
+              </ReplyVars></EventReply></ReplyNodeDataDO>
+            </LogicalUnit></Batch>
+            """)));
+
+        assertEquals("Amount_1", processing.processInputValueTerm("Amount", "Read_input_values", "Amount"));
+        assertEquals("TRANSACTION_ID_1", processing.processInputValueTerm("TRANSACTION_ID", "Read_input_values", "TRANSACTION_ID"));
+        assertEquals("STATUS", processing.processInputValueTerm("STATUS", "Read_input_values", "STATUS"));
+        assertEquals("TRANSACTION_ID", processing.processInputValueTerm("TRANSACTION_ID", null, "TRANSACTION_ID"));
     }
 
     @Test

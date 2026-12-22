@@ -51,6 +51,8 @@ public class MapStorage {
     private final Map<String, String> nodeOutputDataTypes = new HashMap<>();
     // Process node objid -> the signature of the Viya code file its step calls (created or reused)
     private final Map<Short, List<CodeFileSignature.Term>> codeFileSignatures = new HashMap<>();
+    // Reused DS2 code files whose code a Scoring test rejects (written by an older tool version)
+    private final Set<String> staleCodeFiles = new LinkedHashSet<>();
     private final Set<Step> calculatedVariableRulesetNodes = Collections.newSetFromMap(new IdentityHashMap<>());
     // Consumer node id -> the one RuleSet step computing the calculated items that node uses (with their calculated
     // dependencies), in the order they are computed
@@ -82,6 +84,7 @@ public class MapStorage {
         nodeOutputReferences.clear();
         nodeOutputDataTypes.clear();
         codeFileSignatures.clear();
+        staleCodeFiles.clear();
         calculatedVariableRulesetNodes.clear();
         calculatedNodeGroups.clear();
         varInfoIdToVariableNameMap.clear();
