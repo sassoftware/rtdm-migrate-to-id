@@ -48,11 +48,11 @@ Migrating campaigns from RTDM to ID is a 3-step process.
 Run the migration tool from a command/shell window.
 
 ```shell script
-java -jar rtdm-migrate-to-id-0.15.3.jar
+java -jar rtdm-migrate-to-id-0.17.0.jar
 
 or
 # if port 8080 already in use
-java -Dserver.port=8086 -jar rtdm-migrate-to-id-0.15.3.jar
+java -Dserver.port=8086 -jar rtdm-migrate-to-id-0.17.0.jar
 ```
 
 This row inside command/shell will tell you that service successfully started
@@ -83,6 +83,14 @@ The parameter parentFolderUri is optional. The default value is /folders/folders
 
 The parameter useCrossBranchLinks is optional. The default value is "true".
 The use of cross-branch link nodes in the migration tool is an experimental feature. This feature is enabled by default. Cross-branch links will be created in the migrated Decision if the RTDM campaign contains a node with multiple input nodes. If the migration tool generates an error related to cross-branch links then set this parameter to "false".
+
+The parameter batchInputTable is optional (preview). By default every request variable of the RTDM Start node becomes a Decision input, which can be many more than the input table of a Scoring test (an RTDM Batch Simulation table) has. Set batchInputTable to the CAS table as `<caslib>.<table>` (for example `Public.SCORING_INPUT`; the CAS server is `cas-shared-default` unless casServer is given) to keep only the table's columns as inputs: other request variables become internal, or output only if the reply also returns them. The table must exist and be loaded. If it is not found, the Decision is migrated with all request variables as inputs and the result says so; once the table exists, apply it to the migrated Decision with:
+
+```shell script
+POST: localhost:8080/api/rtdm2id/apply-batch-inputs?baseIp={{ID environment}}&login={username}&password={password}&protocol={protocol}&decisionName={Decision name}&batchInputTable={caslib.table}
+```
+
+Only use batchInputTable for a Decision whose callers send no more than the table's columns, and not for a subdiagram whose parent is migrated afterwards: the parent maps all of the subdiagram's request variables.
 
 Calculated RuleSet consolidation is enabled by default to reduce Decision nodes: the calculated items an RTDM node uses are merged into one RuleSet placed before that node. The RuleSet computes the items the node references, and the calculated items those depend on, in dependency order with one assignment each. Like RTDM, which evaluates a calculated item where it is used, every node computes the items it uses itself, so an item used by several nodes is computed in each of them. No RuleSet is created for an individual calculated item. The process-input and extraction RuleSets remain separate.
 
